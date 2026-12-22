@@ -67,13 +67,10 @@ SUPPORTED_KINDS = (
 
 _KIND_LIST = ", ".join(SUPPORTED_KINDS)
 
-# sklearn GBR loss strings -> schema section 2 loss tokens.
-_GBR_LOSS = {
-    "squared_error": "squared",
-    "absolute_error": "absolute",
-    "huber": "huber",
-    "quantile": "quantile",
-}
+# GBR losses: sklearn 1.7.2 native strings, exported VERBATIM (schema section 2
+# amendment, wave 7 commit c160a8e: the tokens ARE sklearn's loss names -
+# sklearn 1.7.2 rejects the old short forms "squared"/"absolute").
+_GBR_LOSSES = ("squared_error", "absolute_error", "huber", "quantile")
 
 # np.euler_gamma, written out (schema section 3 pins the literal).
 _EULER_GAMMA = 0.5772156649015329
@@ -376,9 +373,9 @@ def _export_gbr(model):
     kind = "gradient_boosting_regressor"
     n_features = _n_features(model, kind)
     loss = getattr(model, "loss", None)
-    if loss not in _GBR_LOSS:
+    if loss not in _GBR_LOSSES:
         raise SklearnExportError(
-            f"{kind}: unsupported loss {loss!r} (expected one of {sorted(_GBR_LOSS)})"
+            f"{kind}: unsupported loss {loss!r} (expected one of {sorted(_GBR_LOSSES)})"
         )
     init = getattr(model, "init_", None)
     if not isinstance(init, DummyRegressor):
@@ -401,7 +398,7 @@ def _export_gbr(model):
         _check_feature_range(feature, n_features, f"{kind} stage {s}")
         trees.append(tree)
     payload = {
-        "loss": _GBR_LOSS[loss],
+        "loss": loss,
         "learning_rate": float(model.learning_rate),
         "init_constant": init_constant,
         "trees": trees,
@@ -469,8 +466,21 @@ def _export_isolation_forest(model):
     features_per_tree = [
         [int(j) for j in feats] for feats in model.estimators_features_
     ]
-    max_features = float(getattr(model, "max_features", 1.0))
-    if max_features < 1.0:
+    max_features = getattr(model, "max_features", 1.0)
+    if isinstance(max_features, bool) or not isinstance(max_features, (int, float)):
+        raise SklearnExportError(
+            f"{kind}: invalid max_features {max_features!r} (use a float fraction "
+            "or an integer feature count)"
+        )
+    if max_features < 0:
+        raise SklearnExportError(f"{kind}: invalid max_features {max_features!r} (negative)")
+    # Frozen pin: remap whenever the trees saw feature SUBSETS. A float
+    # max_features selects subsets iff < 1.0; an integer count iff < n_features.
+    if isinstance(max_features, int):
+        remap = max_features < n_features
+    else:
+        remap = max_features < 1.0
+    if remap:
         estimator_features = features_per_tree
         for i, subset in enumerate(estimator_features):
             if not subset:
@@ -483,12 +493,12 @@ def _export_isolation_forest(model):
             if len(set(subset)) != len(subset):
                 raise SklearnExportError(f"{kind} tree {i}: duplicate feature indices {subset}")
     else:
-        # max_features == 1.0: every tree saw all features, local == global.
+        # Every tree saw all features (max_features >= n_features), so the
+        # local indices are already global and no remap is shipped.
         if any(subset != list(range(n_features)) for subset in features_per_tree):
             raise SklearnExportError(
-                f"{kind}: max_features={model.max_features!r} selects feature subsets but "
-                "is not a fraction < 1.0; pass max_features as a float fraction (e.g. 0.5) "
-                "so the per-tree feature subsets can be exported, or use the default 1.0"
+                f"{kind}: trees were fit on feature subsets that do not match "
+                f"max_features={max_features!r}; model was modified after fit"
             )
         estimator_features = None
     trees = []
@@ -841,9 +851,9 @@ def validate_export_dict(d):
 
     if kind == "gradient_boosting_regressor":
         loss = _require_dict(d, "loss", kind)
-        if loss not in ("squared", "absolute", "huber", "quantile"):
+        if loss not in _GBR_LOSSES:
             raise SklearnExportError(
-                f"{kind}: 'loss' must be 'squared', 'absolute', 'huber' or 'quantile', got {loss!r}"
+                f"{kind}: 'loss' must be one of {', '.join(map(repr, _GBR_LOSSES))}, got {loss!r}"
             )
         lr = _require_dict(d, "learning_rate", kind)
         _finite_num(lr, f"{kind} learning_rate")
