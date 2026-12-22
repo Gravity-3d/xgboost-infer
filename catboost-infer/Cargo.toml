@@ -1,6 +1,6 @@
 [package]
 name = "catboost-infer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.74"
 description = "Pure-Rust CatBoost inference: load CatBoost JSON model dumps (oblivious trees) and predict with identical results - no libcatboost C++ dependency."

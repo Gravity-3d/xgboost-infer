@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-22
+
+### Added
+
+- Zero-allocation prediction APIs `Predictor::predict_one_into` /
+  `predict_batch_into` mirroring the sibling crates; the Vec-returning
+  APIs delegate. Optional default-off `parallel` cargo feature (rayon) for
+  batch prediction; the default build keeps `serde_json` as the only
+  dependency.
+- Criterion benchmark suite and batch-scaling benches; see the root
+  BENCHMARKS.md.
+
+### Changed
+
+- Packed per-level split storage: feature index, f32-representable border,
+  and NaN-treatment bits in one struct per level; leaf values stay
+  contiguous leaf-major. Oblivious-tree semantics unchanged (f32
+  quantization at the strict `>` border, LSB-first leaf indexing, f64
+  accumulation, scale/bias order); deep-tree batch ~41% and single row
+  ~33% faster on the committed fixtures. Models deeper than 63 levels are
+  now rejected at parse time with a descriptive error (previously rejected
+  implicitly by the leaf-count invariant).
 ## [0.1.0] - 2026-12-22
 
 ### Added

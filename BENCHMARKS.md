@@ -281,7 +281,7 @@ Reading:
 
 ## Honest notes and caveats
 
-- **Machine-load variance**: this laptop''s measured throughput drifts up to
+- **Machine-load variance**: this laptop's measured throughput drifts up to
   ~4x across days depending on background load. Every number above was
   captured in ONE back-to-back session (~20 minutes) on 2026-12-22, so
   cross-table comparisons are fair; do not compare them against numbers from

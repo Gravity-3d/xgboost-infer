@@ -1,10 +1,31 @@
-﻿# Changelog
+# Changelog
 
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-22
+
+### Added
+
+- Zero-allocation prediction APIs `Predictor::predict_one_into` /
+  `predict_batch_into` mirroring the xgboost-infer shapes; the existing
+  Vec-returning APIs delegate. Optional, default-off `parallel` cargo
+  feature (rayon) parallelizes batch prediction with bit-identical
+  outputs; the default build stays zero-dependency.
+- Criterion benchmark suite (batch vs naive loop vs single row) and
+  batch-scaling benches; see the root BENCHMARKS.md.
+
+### Changed
+
+- Packed split-node storage: feature, decision flags, threshold, and
+  children in one struct per node (categorical bitsets remain in their
+  validated side tables). Semantics unchanged (f64 end-to-end, `<=`
+  splits, zero-bin magic threshold, NaN routing, bitset categories);
+  multiclass batch ~30% and single row ~32% faster on the committed
+  fixtures. The tiny 4-tree categorical fixture pays ~8-10% per row -
+  disclosed in BENCHMARKS.md.
 ## [0.1.0] - 2026-12-22
 
 ### Added

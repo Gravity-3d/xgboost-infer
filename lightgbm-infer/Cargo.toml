@@ -1,6 +1,6 @@
 [package]
 name = "lightgbm-infer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.74"
 description = "Pure-Rust LightGBM inference: load LightGBM text model dumps and predict with identical results - no lib_lightgbm C++ dependency. Zero runtime dependencies."
