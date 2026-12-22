@@ -1,0 +1,480 @@
+//! Prediction engine for parsed sklearn-infer models.
+
+use crate::model::{ClassLabel, Payload, Tree};
+use crate::{Error, Model, Result};
+
+/// Stack scratch capacity for per-class / per-tree buffers; larger models fall
+/// back to a heap allocation so the hot batch path stays allocation-free for
+/// ordinary class counts.
+const STACK_CLASSES: usize = 64;
+
+/// Evaluates a [`Model`] against feature rows.
+///
+/// Every input cell is cast to `f32` and widened back to `f64` before routing
+/// (`x32 = (f64)(f32)x`, schema 4.1); split thresholds stay unquantized `f64`.
+/// NaN routing follows each node's `missing_go_to_left` flag, and equality
+/// routes LEFT (`x32 <= threshold`, schema 4.2). Leaf accumulation and output
+/// transforms are evaluated in `f64`.
+#[derive(Debug, Clone)]
+pub struct Predictor<'m> {
+    model: &'m Model,
+}
+
+impl<'m> Predictor<'m> {
+    /// Create a predictor for `model`.
+    pub fn new(model: &'m Model) -> Self {
+        Predictor { model }
+    }
+
+    /// The model this predictor evaluates.
+    pub fn model(&self) -> &'m Model {
+        self.model
+    }
+
+    /// Predict a single row of `model.num_features()` values.
+    ///
+    /// Returns the scalar prediction: the leaf mean / averaged tree
+    /// prediction for regression models, the predicted class label (numeric
+    /// classes only; use [`Predictor::predict_one_label`] for string labels)
+    /// for classifiers, raw / weighted-median output for the boosting
+    /// regressors, and `-1.0` / `+1.0` for isolation forests.
+    ///
+    /// Returns [`Error::InvalidInput`] when the row width is wrong or the row
+    /// contains a value the model kind does not accept (see schema 4.3:
+    /// NaN is rejected by GBC/GBR/AdaBoost, infinities are rejected by
+    /// everything except isolation_forest).
+    pub fn predict_one(&self, row: &[f64]) -> Result<f64> {
+        self.validate_row(row)?;
+        self.ensure_numeric_labels()?;
+        Ok(self.scalar_row(row))
+    }
+
+    /// Predict a single row into caller-provided `out`, returning the number
+    /// of values written (`1`). Only `out[0]` is written, without allocating.
+    ///
+    /// Returns [`Error::InvalidInput`] when `out` is empty, the row width is
+    /// wrong, or the row contains rejected values.
+    pub fn predict_one_into(&self, row: &[f64], out: &mut [f64]) -> Result<usize> {
+        if out.is_empty() {
+            return Err(Error::InvalidInput(
+                "output buffer has 0 values but model produces 1".to_string(),
+            ));
+        }
+        self.validate_row(row)?;
+        self.ensure_numeric_labels()?;
+        out[0] = self.scalar_row(row);
+        Ok(1)
+    }
+
+    /// Predict the class label of a single row, preserving the label exactly
+    /// as stored in `classes` (JSON number or string).
+    ///
+    /// Returns [`Error::InvalidInput`] for non-classifier models, wrong row
+    /// width, or rejected input values.
+    pub fn predict_one_label(&self, row: &[f64]) -> Result<ClassLabel> {
+        self.validate_row(row)?;
+        match self.class_index(row) {
+            Some(index) => Ok(self.model.classes[index].clone()),
+            None => Err(Error::InvalidInput(format!(
+                "predict_one_label is only supported for classifiers (model kind is `{}`)",
+                self.model.kind.as_str()
+            ))),
+        }
+    }
+
+    /// Predict a batch of rows; one scalar per row in input order (identical
+    /// to [`Predictor::predict_one`]).
+    ///
+    /// Returns [`Error::InvalidInput`] if any row has the wrong width or
+    /// contains rejected values.
+    pub fn predict_batch(&self, rows: &[&[f64]]) -> Result<Vec<f64>> {
+        let mut flat = vec![0.0; rows.len()];
+        let written = self.predict_batch_into(rows, &mut flat)?;
+        flat.truncate(written);
+        Ok(flat)
+    }
+
+    /// Predict a batch of rows into a flat `out` buffer (one value per row),
+    /// returning the number of values written.
+    ///
+    /// Row `i` occupies `out[i]`, identical to [`Predictor::predict_one`].
+    /// Only the first `rows.len()` slots of `out` are written; the hot path
+    /// allocates nothing. All rows are validated before any output is
+    /// written, so the error for the first malformed row matches the per-row
+    /// APIs.
+    ///
+    /// With the optional `parallel` feature enabled, rows are evaluated in
+    /// parallel with identical per-row arithmetic; results are bit-identical
+    /// to the sequential path.
+    pub fn predict_batch_into(&self, rows: &[&[f64]], out: &mut [f64]) -> Result<usize> {
+        self.ensure_numeric_labels()?;
+        self.fill_batch(rows, out, 1, |row, chunk| {
+            chunk[0] = self.scalar_row(row);
+        })
+    }
+
+    /// Per-class probabilities for a single row, in `classes` order.
+    ///
+    /// Supported for classifiers (decision_tree / random_forest / extra_trees
+    /// classification, gradient_boosting_classifier, adaboost_classifier).
+    /// For other kinds returns [`Error::InvalidInput`].
+    pub fn predict_proba_one(&self, row: &[f64]) -> Result<Vec<f64>> {
+        self.validate_row(row)?;
+        let width = self.proba_width()?;
+        let mut out = vec![0.0; width];
+        self.proba_into(row, &mut out);
+        Ok(out)
+    }
+
+    /// Predict class probabilities for a single row into caller-provided
+    /// `out`, returning the number of values written (`num_classes`).
+    ///
+    /// Only the first `num_classes` slots of `out` are written, without
+    /// allocating. Returns [`Error::InvalidInput`] when the kind does not
+    /// produce probabilities, the row is malformed, or `out` is too small.
+    pub fn predict_proba_one_into(&self, row: &[f64], out: &mut [f64]) -> Result<usize> {
+        self.validate_row(row)?;
+        let width = self.proba_width()?;
+        let slot = output_slot(out, width)?;
+        self.proba_into(row, slot);
+        Ok(width)
+    }
+
+    /// Predict class probabilities for a batch of rows; each output row has
+    /// `num_classes` values in `classes` order (identical to
+    /// [`Predictor::predict_proba_one`]).
+    pub fn predict_proba_batch(&self, rows: &[&[f64]]) -> Result<Vec<Vec<f64>>> {
+        let width = self.proba_width()?;
+        let total = rows
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| Error::InvalidInput("batch output size overflows usize".to_string()))?;
+        let mut flat = vec![0.0; total];
+        let written = self.predict_proba_batch_into(rows, &mut flat)?;
+        flat.truncate(written);
+        Ok(flat.chunks_exact(width).map(<[f64]>::to_vec).collect())
+    }
+
+    /// Predict class probabilities for a batch of rows into a flat row-major
+    /// `out` buffer, returning the total number of values written.
+    ///
+    /// Row `i` occupies `out[i * k..(i + 1) * k]` where `k = num_classes()`.
+    /// Allocation-free on the hot path; with the `parallel` feature rows are
+    /// evaluated in parallel with bit-identical results.
+    pub fn predict_proba_batch_into(&self, rows: &[&[f64]], out: &mut [f64]) -> Result<usize> {
+        let width = self.proba_width()?;
+        self.fill_batch(rows, out, width, |row, chunk| {
+            self.proba_into(row, chunk);
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Internal helpers
+    // ------------------------------------------------------------------
+
+    /// Width of `decision_function` output per row; `Err` for kinds without
+    /// one.
+    fn proba_width(&self) -> Result<usize> {
+        match &self.model.payload {
+            Payload::DecisionTree { .. } | Payload::Forest { .. } => {
+                if self.model.is_classifier() {
+                    Ok(self.model.classes.len())
+                } else {
+                    Err(unsupported("predict_proba", self.model))
+                }
+            }
+        }
+    }
+
+    /// Whether the row is well-formed for this model: exact feature count and
+    /// the schema 4.3 NaN / inf acceptance matrix.
+    fn validate_row(&self, row: &[f64]) -> Result<()> {
+        let num_features = self.model.num_features;
+        if row.len() != num_features {
+            return Err(Error::InvalidInput(format!(
+                "row has {} features but model expects {num_features}",
+                row.len()
+            )));
+        }
+        let kind = self.model.kind;
+        for &value in row {
+            if value.is_nan() {
+                if !kind.accepts_nan() {
+                    return Err(Error::InvalidInput(format!(
+                        "Input X contains NaN: {} does not accept missing values",
+                        kind.as_str()
+                    )));
+                }
+            } else if value.is_infinite() && !kind.accepts_inf() {
+                return Err(Error::InvalidInput(format!(
+                    "Input X contains infinity or a value too large for dtype('float32'): {} does not accept infinite values",
+                    kind.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_rows(&self, rows: &[&[f64]]) -> Result<()> {
+        for row in rows {
+            self.validate_row(row)?;
+        }
+        Ok(())
+    }
+
+    /// Scalar `predict` returns f64 labels for classifiers, which only exists
+    /// for numeric class labels.
+    fn ensure_numeric_labels(&self) -> Result<()> {
+        if !self.model.is_classifier() {
+            return Ok(());
+        }
+        if let Some(label) = self
+            .model
+            .classes
+            .iter()
+            .find(|label| label.as_f64().is_none())
+        {
+            return Err(Error::InvalidInput(format!(
+                "class labels are non-numeric (e.g. `{label}`); scalar `predict` returns f64 class labels only for numeric classes - use predict_one_label or predict_proba_one"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate all rows, then run `eval` per row into flat row-major `out`
+    /// chunks of `width` values (sequentially or with rayon when `parallel`
+    /// is enabled).
+    fn fill_batch<F>(
+        &self,
+        rows: &[&[f64]],
+        out: &mut [f64],
+        width: usize,
+        eval: F,
+    ) -> Result<usize>
+    where
+        F: Fn(&[f64], &mut [f64]) + Sync,
+    {
+        self.validate_rows(rows)?;
+        let total = rows
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| Error::InvalidInput("batch output size overflows usize".to_string()))?;
+        if out.len() < total {
+            return Err(Error::InvalidInput(format!(
+                "output buffer has {} values but batch produces {total}",
+                out.len()
+            )));
+        }
+        let out = &mut out[..total];
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            out.par_chunks_mut(width)
+                .zip(rows.par_iter())
+                .for_each(|(chunk, row)| eval(row, chunk));
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            for (chunk, row) in out.chunks_mut(width).zip(rows.iter()) {
+                eval(row, chunk);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Predicted class index for classifiers; `None` for non-classifiers.
+    fn class_index(&self, row: &[f64]) -> Option<usize> {
+        match &self.model.payload {
+            Payload::DecisionTree { tree } => {
+                if self.model.is_classifier() {
+                    let leaf = tree.leaf(row);
+                    Some(argmax_first(tree.leaf_values(leaf)))
+                } else {
+                    None
+                }
+            }
+            Payload::Forest { trees } => {
+                if self.model.is_classifier() {
+                    let classes = self.model.classes.len();
+                    let mut stack = [0.0f64; STACK_CLASSES];
+                    let mut heap = Vec::new();
+                    let proba = scratch(&mut stack, &mut heap, classes);
+                    forest_proba_into(trees, row, proba);
+                    Some(argmax_first(proba))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Scalar prediction for a validated row with numeric labels.
+    fn scalar_row(&self, row: &[f64]) -> f64 {
+        if let Some(index) = self.class_index(row) {
+            return numeric_label(&self.model.classes[index]);
+        }
+        match &self.model.payload {
+            Payload::DecisionTree { tree } => tree.scalar_leaf_value(tree.leaf(row)),
+            Payload::Forest { trees } => forest_predict(trees, row),
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("classifier payloads are handled by class_index"),
+        }
+    }
+
+    /// Probabilities for a validated row; `out.len() == proba_width()`.
+    fn proba_into(&self, row: &[f64], out: &mut [f64]) {
+        match &self.model.payload {
+            Payload::DecisionTree { tree } if self.model.is_classifier() => {
+                let leaf = tree.leaf(row);
+                out.copy_from_slice(tree.leaf_values(leaf));
+            }
+            Payload::Forest { trees } if self.model.is_classifier() => {
+                forest_proba_into(trees, row, out)
+            }
+            _ => unreachable!("proba_width checked that this kind produces probabilities"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree evaluation (schema 4.1 / 4.2)
+// ---------------------------------------------------------------------------
+
+impl Tree {
+    /// Walk from root 0 to a leaf, returning the leaf node index.
+    ///
+    /// Routing: `x32 = (f64)(f32)x`; NaN goes LEFT iff `missing_go_to_left`,
+    /// otherwise LEFT iff `x32 <= threshold` (equality goes LEFT).
+    #[inline]
+    pub(crate) fn leaf(&self, row: &[f64]) -> usize {
+        let mut index = 0usize;
+        loop {
+            // SAFETY: parse_tree validated every child index < nodes.len() and
+            // that the structure is a single acyclic tree rooted at 0, so
+            // `index` is always in bounds and the walk terminates at a leaf.
+            let packed = unsafe { *self.nodes.get_unchecked(index) };
+            let left = packed.left;
+            let right = packed.right;
+            if left == -1 && right == -1 {
+                return index;
+            }
+            // SAFETY: parse_tree validated every internal-node split feature
+            // to be < num_features (after estimator_features remapping) and
+            // every public entry point validates row.len() == num_features.
+            let value = unsafe { *row.get_unchecked(packed.split_index as usize) };
+            let x32 = (value as f32) as f64;
+            let go_left = if x32.is_nan() {
+                packed.missing_go_left()
+            } else {
+                x32 <= packed.condition
+            };
+            index = if go_left {
+                left as usize
+            } else {
+                right as usize
+            };
+        }
+    }
+
+    /// Row of leaf values at `leaf` (length `value_dim`).
+    #[inline]
+    pub(crate) fn leaf_values(&self, leaf: usize) -> &[f64] {
+        debug_assert!(self.value_dim > 0);
+        let start = leaf * self.value_dim;
+        &self.values[start..start + self.value_dim]
+    }
+
+    /// Scalar leaf value (regression trees, `value_dim == 1`).
+    #[inline]
+    pub(crate) fn scalar_leaf_value(&self, leaf: usize) -> f64 {
+        debug_assert_eq!(self.value_dim, 1);
+        self.values[leaf]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-family math
+// ---------------------------------------------------------------------------
+
+/// Schema 4.5: sum per-tree probas in estimator order, then ONE divide.
+fn forest_proba_into(trees: &[Tree], row: &[f64], out: &mut [f64]) {
+    out.fill(0.0);
+    for tree in trees {
+        let leaf = tree.leaf(row);
+        for (slot, &value) in out.iter_mut().zip(tree.leaf_values(leaf)) {
+            *slot += value;
+        }
+    }
+    let count = trees.len() as f64;
+    for slot in out.iter_mut() {
+        *slot /= count;
+    }
+}
+
+/// Schema 4.5: sum per-tree predictions in estimator order, then divide.
+fn forest_predict(trees: &[Tree], row: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for tree in trees {
+        let leaf = tree.leaf(row);
+        sum += tree.scalar_leaf_value(leaf);
+    }
+    sum / trees.len() as f64
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+/// First index holding the maximum value (argmax-first, ties keep the lowest
+/// index).
+#[inline]
+fn argmax_first(values: &[f64]) -> usize {
+    debug_assert!(!values.is_empty());
+    let mut best_index = 0usize;
+    let mut best_value = values[0];
+    for (index, &value) in values.iter().enumerate().skip(1) {
+        if value > best_value {
+            best_value = value;
+            best_index = index;
+        }
+    }
+    best_index
+}
+
+#[inline]
+fn numeric_label(label: &ClassLabel) -> f64 {
+    label
+        .as_f64()
+        .expect("numeric labels are validated before evaluation")
+}
+
+#[inline]
+fn scratch<'a>(
+    stack: &'a mut [f64; STACK_CLASSES],
+    heap: &'a mut Vec<f64>,
+    len: usize,
+) -> &'a mut [f64] {
+    if len <= STACK_CLASSES {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0.0);
+        heap.as_mut_slice()
+    }
+}
+
+fn unsupported(method: &str, model: &Model) -> Error {
+    Error::InvalidInput(format!(
+        "{method} is not supported for model kind `{}`",
+        model.kind.as_str()
+    ))
+}
+
+fn output_slot(out: &mut [f64], width: usize) -> Result<&mut [f64]> {
+    if out.len() < width {
+        return Err(Error::InvalidInput(format!(
+            "output buffer has {} values but model produces {width}",
+            out.len()
+        )));
+    }
+    Ok(&mut out[..width])
+}
