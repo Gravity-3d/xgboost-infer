@@ -752,6 +752,17 @@ fn rejects_wrong_param_types() {
 }
 
 #[test]
+fn rejects_malformed_base_score_forms() {
+    for base in ["", "   ", "[]", "[", "abc", "[1.0", "[0.5]extra"] {
+        let value = base_model("reg:squarederror", 1, 0, base, vec![], None);
+        expect_invalid_model(&value, "base_score");
+    }
+    // Legacy plain form still parses.
+    let value = base_model("reg:squarederror", 1, 0, "0.5", vec![], None);
+    assert!(Model::from_json(&value.to_string()).is_ok());
+}
+
+#[test]
 fn rejects_parallel_array_length_mismatch() {
     let mut tree = one_split_tree();
     tree["right_children"] = json!([2, -1]);
