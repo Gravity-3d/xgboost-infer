@@ -20,3 +20,8 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [dev-dependencies]
 # Test-only: parses tests/parity/fixtures/*/meta.json. Not a runtime dependency.
 serde_json = "1"
+criterion = "0.5"
+
+[[bench]]
+name = "predict"
+harness = false

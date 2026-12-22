@@ -45,6 +45,7 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 name = "catboost-infer"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "serde_json",
 ]
 
@@ -267,6 +268,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 name = "lightgbm-infer"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "serde_json",
 ]
 
