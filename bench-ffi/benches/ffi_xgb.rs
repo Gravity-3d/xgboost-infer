@@ -49,11 +49,20 @@ unsafe fn get_ffi<F>(module: *mut c_void, name: &str) -> F {
     std::mem::transmute_copy::<*mut c_void, F>(&p)
 }
 
-type XGBoosterCreateFn = unsafe extern "C" fn(*const *const c_char, u64, *mut BoosterHandle) -> c_int;
+type XGBoosterCreateFn =
+    unsafe extern "C" fn(*const *const c_char, u64, *mut BoosterHandle) -> c_int;
 type XGBoosterLoadModelFn = unsafe extern "C" fn(BoosterHandle, *const c_char) -> c_int;
-type XGDMatrixCreateFromMatFn = unsafe extern "C" fn(*const f32, u64, u64, f32, *mut DMatrixHandle) -> c_int;
-type XGBoosterPredictFn =
-    unsafe extern "C" fn(BoosterHandle, DMatrixHandle, c_int, c_uint, c_int, *mut u64, *mut *const f32) -> c_int;
+type XGDMatrixCreateFromMatFn =
+    unsafe extern "C" fn(*const f32, u64, u64, f32, *mut DMatrixHandle) -> c_int;
+type XGBoosterPredictFn = unsafe extern "C" fn(
+    BoosterHandle,
+    DMatrixHandle,
+    c_int,
+    c_uint,
+    c_int,
+    *mut u64,
+    *mut *const f32,
+) -> c_int;
 type XGDMatrixFreeFn = unsafe extern "C" fn(DMatrixHandle);
 type XGBoosterFreeFn = unsafe extern "C" fn(BoosterHandle);
 
@@ -119,7 +128,13 @@ fn run_case(api: &Api, label: &str, case: &Path, nclass: usize) {
         let input = flat_f32(&rows);
         let mut dmat: DMatrixHandle = std::ptr::null_mut();
         let rc = unsafe {
-            (api.dmat_create)(input.as_ptr(), n as u64, rows[0].len() as u64, f32::NAN, &mut dmat)
+            (api.dmat_create)(
+                input.as_ptr(),
+                n as u64,
+                rows[0].len() as u64,
+                f32::NAN,
+                &mut dmat,
+            )
         };
         assert_eq!(rc, 0, "XGDMatrixCreateFromMat failed: {rc}");
         let (p50, reps) = time_p50(|| {

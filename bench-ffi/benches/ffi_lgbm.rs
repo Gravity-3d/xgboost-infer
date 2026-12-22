@@ -59,7 +59,13 @@ fn flat_rows(rows: &[&[f64]]) -> Vec<f64> {
     rows.iter().flat_map(|r| r.iter().copied()).collect()
 }
 
-fn predict(handle: BoosterHandle, param: *const c_char, input: &[f64], nrow: usize, out: &mut [f64]) -> usize {
+fn predict(
+    handle: BoosterHandle,
+    param: *const c_char,
+    input: &[f64],
+    nrow: usize,
+    out: &mut [f64],
+) -> usize {
     let mut out_len: i64 = 0;
     let rc = unsafe {
         LGBM_BoosterPredictForMat(
@@ -101,7 +107,10 @@ fn main() {
     let fixture = read_csv(repo.join("X.csv").to_str().expect("utf8 path"));
     let expected = read_csv(repo.join("expected.csv").to_str().expect("utf8 path"));
     assert!(!fixture.is_empty(), "no fixture rows");
-    assert!(fixture.iter().all(|r| r.len() == NCOL), "unexpected feature count");
+    assert!(
+        fixture.iter().all(|r| r.len() == NCOL),
+        "unexpected feature count"
+    );
 
     let model_c = CString::new(model.to_str().expect("utf8 path")).unwrap();
     let param = CString::new("").unwrap();
