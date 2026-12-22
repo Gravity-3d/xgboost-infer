@@ -1,5 +1,6 @@
 {
   "case": "binary_d4",
+  "xgboost_version": "3.2.0",
   "objective": "binary:logistic",
   "num_features": 8,
   "num_classes": 0,

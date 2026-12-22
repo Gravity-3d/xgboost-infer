@@ -29,12 +29,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - C ABI (`src/ffi.rs`, exported by the `cdylib`/`staticlib` targets):
   `xgbi_load_model_from_json` / `xgbi_load_model_from_file` / `xgbi_free_model` /
   `xgbi_predict_row` / `xgbi_num_features` / `xgbi_num_outputs` / `xgbi_last_error`
-  with `XGBI_STATUS_*` codes; panic-guarded boundaries, thread-local error strings.
+  with `XGBI_STATUS_*` codes; panic-guarded boundaries, thread-local error strings;
+  official C header shipped at `include/xgboost_infer.h`, exercised by a real
+  C program (`tests/c_abi_smoke.c`) compiled with `gcc` against the staticlib
+  in CI.
 - Hardening: parser proven total - truncation battery + 2000-iteration seeded
   mutation fuzz (`tests/hardening.rs`); malformed models return
   `Error::InvalidModel`, including non-finite `base_score` values.
-- Parity test harness: fixtures generated from real XGBoost 3.2.0 with fixed
-  seeds (`tests/parity/gen_fixtures.py`) — 7 models, 253 rows, tolerance 1e-6.
+- Parity test harness: fixtures generated from real XGBoost 1.7.6 / 2.1.4 /
+  3.2.0 with fixed seeds (`tests/parity/gen_fixtures.py`) — 13 models,
+  521 rows, tolerance 1e-6; both `base_score` string forms (scalar legacy +
+  vector) and both `default_left` routing conventions pinned by committed
+  per-version fixtures.
+
+- CI: GitHub Actions on ubuntu-latest + windows-latest running fmt, clippy
+  (`-D warnings`), the full test suite, release builds, and the C link smoke
+  (`runner execution begins at first push`).
 
 ### Notes
 

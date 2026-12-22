@@ -114,13 +114,15 @@ fn parity_vs_python_xgboost() {
     }
 
     // All 7 fixture cases must be present and exercised.
+    // The full fixture matrix must be present and exercised: 8 cases from
+    // XGBoost 3.2.0 (incl. named features) + 3 from 1.7.6 + 2 from 2.1.4.
     assert!(
-        checked_cases >= 7,
-        "expected >= 7 fixture cases, ran {checked_cases}"
+        checked_cases >= 13,
+        "expected >= 13 fixture cases, ran {checked_cases}"
     );
     assert!(
-        checked_rows > 200,
-        "expected > 200 fixture rows, ran {checked_rows}"
+        checked_rows > 450,
+        "expected > 450 fixture rows, ran {checked_rows}"
     );
 }
 

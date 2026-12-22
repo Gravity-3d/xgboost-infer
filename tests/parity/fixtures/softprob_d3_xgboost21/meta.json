@@ -1,0 +1,13 @@
+{
+  "case": "softprob_d3_xgboost21",
+  "xgboost_version": "2.1.4",
+  "objective": "multi:softprob",
+  "num_features": 6,
+  "num_classes": 3,
+  "base_score": "5E-1",
+  "rows": 42,
+  "num_trees": 27,
+  "split_nodes_with_default_left": 0,
+  "total_split_nodes": 171,
+  "tolerance": 1e-06
+}
