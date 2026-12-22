@@ -17,20 +17,37 @@ pub(crate) enum ObjectiveKind {
     Multiclass,
 }
 
+/// One split node packed for cache-friendly tree walking.
+///
+/// The low decision-type bits encode categorical (bit 0), default-left
+/// (bit 1), and the missing type (bits 2-3), matching LightGBM's
+/// `decision_type`. Categorical bitsets stay in the side tables on [`Tree`];
+/// only the word-range ordinal is stored here.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackedNode {
+    pub(crate) feature: u32,
+    pub(crate) left_child: i64,
+    pub(crate) right_child: i64,
+    pub(crate) threshold: f64,
+    pub(crate) decision: u8,
+    pub(crate) cat_ordinal: u32,
+}
+
+impl PackedNode {
+    pub(crate) const NO_CAT_ORDINAL: u32 = u32::MAX;
+
+    pub(crate) fn is_categorical(&self) -> bool {
+        self.decision & 1 != 0
+    }
+}
+
 /// The inference-relevant contents of one LightGBM tree.
 #[derive(Debug, Clone)]
 pub(crate) struct Tree {
-    pub(crate) split_feature: Vec<usize>,
-    pub(crate) threshold: Vec<f64>,
-    pub(crate) decision_type: Vec<i64>,
-    pub(crate) left_child: Vec<i64>,
-    pub(crate) right_child: Vec<i64>,
+    pub(crate) nodes: Vec<PackedNode>,
     pub(crate) leaf_value: Vec<f64>,
     pub(crate) cat_boundaries: Vec<usize>,
     pub(crate) cat_threshold: Vec<u64>,
-    /// Categorical-word range ordinal for each split node, assigned by node
-    /// index rather than by the order in which a row visits nodes.
-    pub(crate) cat_ordinal: Vec<Option<usize>>,
 }
 
 /// A parsed LightGBM text-v4 model.
@@ -585,6 +602,11 @@ fn parse_tree(raw: &RawTree, num_features: usize) -> Result<Tree> {
                 num_features
             )));
         }
+        if u32::try_from(feature).is_err() {
+            return Err(invalid_model(format!(
+                "{context}.split_feature[{node}] = {feature} exceeds the supported u32 node packing range"
+            )));
+        }
     }
     for (node, &decision) in decision_type.iter().enumerate() {
         if decision < 0 {
@@ -620,26 +642,43 @@ fn parse_tree(raw: &RawTree, num_features: usize) -> Result<Tree> {
     }
     let (cat_boundaries, cat_threshold) =
         parse_categorical_fields(&raw.fields, &context, cat_count)?;
-    let mut cat_ordinal = vec![None; split_count];
-    let mut ordinal = 0usize;
+    if u32::try_from(cat_count).is_err() {
+        return Err(invalid_model(format!(
+            "{context}: too many categorical split nodes for u32 ordinals"
+        )));
+    }
+    let mut cat_ordinal = vec![PackedNode::NO_CAT_ORDINAL; split_count];
+    let mut ordinal = 0u32;
     for (node, &decision) in decision_type.iter().enumerate() {
         if decision & 1 != 0 {
-            cat_ordinal[node] = Some(ordinal);
+            cat_ordinal[node] = ordinal;
             ordinal += 1;
         }
     }
 
     validate_links(&left_child, &right_child, split_count, num_leaves, &context)?;
 
+    let mut nodes = Vec::with_capacity(split_count);
+    for node in 0..split_count {
+        let feature = u32::try_from(split_feature[node]).map_err(|_| {
+            invalid_model(format!(
+                "{context}.split_feature[{node}] exceeds the supported u32 node packing range"
+            ))
+        })?;
+        nodes.push(PackedNode {
+            feature,
+            left_child: left_child[node],
+            right_child: right_child[node],
+            threshold: threshold[node],
+            decision: decision_type[node] as u8,
+            cat_ordinal: cat_ordinal[node],
+        });
+    }
+
     Ok(Tree {
-        split_feature,
-        threshold,
-        decision_type,
-        left_child,
-        right_child,
+        nodes,
         leaf_value,
         cat_boundaries,
         cat_threshold,
-        cat_ordinal,
     })
 }
