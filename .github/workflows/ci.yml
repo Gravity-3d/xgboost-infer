@@ -1,0 +1,32 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GCC
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y gcc
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: C ABI smoke (gcc + staticlib)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo build --release
+          gcc -std=c11 -Wall -Wextra -Iinclude tests/c_abi_smoke.c target/release/libxgboost_infer.a -lpthread -ldl -lm -o target/c_abi_smoke
+          ./target/c_abi_smoke tests/parity/fixtures/binary_d4/model.json
+      - name: Release build smoke
+        if: matrix.os == 'windows-latest'
+        run: cargo build --release
