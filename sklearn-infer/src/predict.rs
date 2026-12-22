@@ -274,7 +274,9 @@ impl<'m> Predictor<'m> {
                 }
             }
             Payload::GradientBoostingClassifier { .. } => Ok(self.model.classes.len()),
-            Payload::IsolationForest { .. } => Err(unsupported("predict_proba", self.model)),
+            Payload::GradientBoostingRegressor { .. } | Payload::IsolationForest { .. } => {
+                Err(unsupported("predict_proba", self.model))
+            }
         }
     }
 
@@ -442,7 +444,7 @@ impl<'m> Predictor<'m> {
                 };
                 Some(index)
             }
-            Payload::IsolationForest { .. } => None,
+            Payload::GradientBoostingRegressor { .. } | Payload::IsolationForest { .. } => None,
         }
     }
 
@@ -454,6 +456,12 @@ impl<'m> Predictor<'m> {
         match &self.model.payload {
             Payload::DecisionTree { tree } => tree.scalar_leaf_value(tree.leaf(row)),
             Payload::Forest { trees } => forest_predict(trees, row),
+            Payload::GradientBoostingRegressor {
+                learning_rate,
+                init_constant,
+                trees,
+                ..
+            } => gbr_predict(*learning_rate, *init_constant, trees, row),
             Payload::IsolationForest {
                 trees,
                 denominator,
@@ -683,6 +691,17 @@ fn softmax_into(values: &mut [f64]) {
     for value in values.iter_mut() {
         *value /= sum;
     }
+}
+
+/// Schema 4.7: `raw = init_constant + sum over stages (lr * leaf_mean)`;
+/// identity output, no clipping (all four losses share this path).
+fn gbr_predict(learning_rate: f64, init_constant: f64, trees: &[Tree], row: &[f64]) -> f64 {
+    let mut raw = init_constant;
+    for tree in trees {
+        let leaf = tree.leaf(row);
+        raw += learning_rate * tree.scalar_leaf_value(leaf);
+    }
+    raw
 }
 
 /// Schema 4.10: per estimator (in order) walk to a leaf and read

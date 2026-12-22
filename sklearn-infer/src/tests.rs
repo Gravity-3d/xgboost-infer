@@ -1768,3 +1768,173 @@ fn argmax(values: &[f64]) -> usize {
     }
     best
 }
+
+// ---------------------------------------------------------------------------
+// gradient_boosting_regressor (schema 4.7)
+// ---------------------------------------------------------------------------
+
+fn gbr_model(
+    n_features: usize,
+    loss: &str,
+    learning_rate: f64,
+    init_constant: f64,
+    trees: Vec<Value>,
+) -> Value {
+    let mut model = envelope("gradient_boosting_regressor", n_features);
+    model["loss"] = json!(loss);
+    model["learning_rate"] = json!(learning_rate);
+    model["init_constant"] = json!(init_constant);
+    model["trees"] = json!(trees);
+    model
+}
+
+fn gbr_two_stage_model(loss: &str) -> Value {
+    gbr_model(
+        1,
+        loss,
+        0.1,
+        1.5,
+        vec![
+            split_tree(0, 0.5, false, vec![-1.0], vec![2.0]),
+            leaf_tree(vec![3.0]),
+        ],
+    )
+}
+
+#[test]
+fn gradient_boosting_regressor_raw_identity_all_losses() {
+    for loss in ["squared", "absolute", "huber", "quantile"] {
+        let value = gbr_two_stage_model(loss);
+        let model = parse(&value);
+        assert_eq!(model.kind(), Kind::GradientBoostingRegressor);
+        assert_eq!(model.task(), Some(Task::Regression));
+        assert_eq!(model.loss(), Some(loss));
+        assert_eq!(model.num_classes(), 1);
+        assert_eq!(model.num_trees(), 2);
+        assert!(model.classes().is_empty());
+        let predictor = Predictor::new(&model);
+
+        // Row [0.0]: tree0 left -> -1.0; tree1 -> 3.0.
+        // raw = init_constant + lr * leaf0 + lr * leaf1, in stage order.
+        let mut left_expected = 1.5;
+        left_expected -= 0.1;
+        left_expected += 0.3;
+        assert_eq!(predictor.predict_one(&[0.0]).unwrap(), left_expected);
+        // Row [1.0]: tree0 right -> 2.0.
+        let mut right_expected = 1.5;
+        right_expected += 0.2;
+        right_expected += 0.3;
+        assert_eq!(predictor.predict_one(&[1.0]).unwrap(), right_expected);
+        // Equality goes LEFT.
+        assert_eq!(predictor.predict_one(&[0.5]).unwrap(), left_expected);
+        // NaN rejected for GBR (schema 4.3), unlike plain trees.
+        expect_invalid_input(
+            predictor.predict_one(&[f64::NAN]),
+            "does not accept missing values",
+        );
+    }
+
+    // Unsupported loss names are rejected with guidance.
+    let bad = gbr_two_stage_model("poisson");
+    assert_invalid_model(&bad, "unsupported");
+    assert_invalid_model(&bad, "gradient_boosting_regressor");
+    assert_invalid_model(&bad, "quantile");
+}
+
+#[test]
+fn gradient_boosting_regressor_identity_no_clipping() {
+    // Raw output is returned unchanged, even far outside any probability
+    // range.
+    let value = gbr_model(1, "huber", 0.5, 1000.0, vec![leaf_tree(vec![400.0])]);
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+    assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1000.0 + 0.5 * 400.0);
+    assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1200.0);
+
+    let negative = gbr_model(1, "absolute", 1.0, -50.0, vec![leaf_tree(vec![-25.0])]);
+    let model = parse(&negative);
+    let predictor = Predictor::new(&model);
+    assert_eq!(predictor.predict_one(&[3.0]).unwrap(), -75.0);
+
+    // No proba / decision_function / score_samples / labels for GBR.
+    expect_invalid_input(predictor.predict_proba_one(&[0.0]), "predict_proba");
+    expect_invalid_input(predictor.decision_function_one(&[0.0]), "decision_function");
+    expect_invalid_input(predictor.score_samples_one(&[0.0]), "score_samples");
+    expect_invalid_input(predictor.predict_one_label(&[0.0]), "classifiers");
+}
+
+#[test]
+fn gradient_boosting_regressor_rejects_nan_and_inf() {
+    let model = parse(&gbr_two_stage_model("squared"));
+    let predictor = Predictor::new(&model);
+    expect_invalid_input(predictor.predict_one(&[f64::NAN]), "NaN");
+    expect_invalid_input(predictor.predict_one(&[f64::INFINITY]), "infinity");
+    expect_invalid_input(predictor.predict_one(&[f64::NEG_INFINITY]), "infinity");
+    expect_invalid_input(
+        predictor.predict_batch(&[&[0.0], &[f64::NAN]]),
+        "does not accept missing values",
+    );
+}
+
+#[test]
+fn gradient_boosting_regressor_batch_and_into() {
+    let model = parse(&gbr_two_stage_model("squared"));
+    let predictor = Predictor::new(&model);
+    let rows: [&[f64]; 2] = [&[0.0], &[1.0]];
+    let left = predictor.predict_one(&[0.0]).unwrap();
+    let right = predictor.predict_one(&[1.0]).unwrap();
+    assert_eq!(predictor.predict_batch(&rows).unwrap(), vec![left, right]);
+
+    let mut flat = [9.0f64; 4];
+    assert_eq!(predictor.predict_batch_into(&rows, &mut flat).unwrap(), 2);
+    assert_eq!(&flat[..2], &[left, right]);
+    assert_eq!(&flat[2..], &[9.0, 9.0]);
+
+    let mut out = [9.0f64; 2];
+    assert_eq!(predictor.predict_one_into(&[1.0], &mut out).unwrap(), 1);
+    assert_eq!(out[0], right);
+    assert_eq!(out[1], 9.0);
+
+    expect_invalid_input(
+        predictor.predict_batch_into(&rows, &mut [0.0]),
+        "batch produces 2",
+    );
+}
+
+#[test]
+fn gradient_boosting_regressor_guards() {
+    let mut no_trees = gbr_two_stage_model("squared");
+    no_trees.as_object_mut().unwrap().remove("trees");
+    assert_invalid_model(&no_trees, "trees");
+
+    let empty = gbr_model(1, "squared", 0.1, 0.0, vec![]);
+    assert_invalid_model(&empty, "at least one tree");
+
+    let mut no_lr = gbr_two_stage_model("squared");
+    no_lr.as_object_mut().unwrap().remove("learning_rate");
+    assert_invalid_model(&no_lr, "learning_rate");
+
+    let mut no_init = gbr_two_stage_model("squared");
+    no_init.as_object_mut().unwrap().remove("init_constant");
+    assert_invalid_model(&no_init, "init_constant");
+
+    let mut bad_init = gbr_two_stage_model("squared");
+    bad_init["init_constant"] = json!("zero");
+    assert_invalid_model(&bad_init, "init_constant");
+
+    // Regression trees carry scalar leaf values.
+    let wide = gbr_model(1, "squared", 0.1, 0.0, vec![leaf_tree(vec![1.0, 2.0])]);
+    assert_invalid_model(&wide, "expected 1 value columns");
+
+    // Non-finite raw literal in init_constant.
+    let raw = r#"{"format":"sklearn-infer/1","kind":"gradient_boosting_regressor","n_features":1,"feature_names":null,"loss":"squared","learning_rate":0.1,"init_constant":1e999,"trees":[{"left":[-1],"right":[-1],"feature":[-1],"threshold":[-2.0],"missing_go_to_left":[false],"values":[[0.0]]}]}"#;
+    match Model::from_json(raw) {
+        Err(Error::InvalidModel(msg)) => {
+            assert!(
+                msg.contains("finite") || msg.contains("not valid JSON"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected InvalidModel, got {other:?}"),
+    }
+}

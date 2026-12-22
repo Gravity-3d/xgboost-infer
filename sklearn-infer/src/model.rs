@@ -189,6 +189,27 @@ impl GbcLoss {
     }
 }
 
+/// Loss of a `gradient_boosting_regressor` model (all four share one raw
+/// identity predict path, schema 4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GbrLoss {
+    Squared,
+    Absolute,
+    Huber,
+    Quantile,
+}
+
+impl GbrLoss {
+    fn as_str(self) -> &'static str {
+        match self {
+            GbrLoss::Squared => "squared",
+            GbrLoss::Absolute => "absolute",
+            GbrLoss::Huber => "huber",
+            GbrLoss::Quantile => "quantile",
+        }
+    }
+}
+
 /// Kind-specific payload (schema section 2).
 #[derive(Debug, Clone)]
 pub(crate) enum Payload {
@@ -204,6 +225,12 @@ pub(crate) enum Payload {
         init_raw: Vec<f64>,
         /// Stage-major: `stages[s]` has 1 tree (binary) or K trees (multiclass).
         stages: Vec<Vec<Tree>>,
+    },
+    GradientBoostingRegressor {
+        loss: GbrLoss,
+        learning_rate: f64,
+        init_constant: f64,
+        trees: Vec<Tree>,
     },
     IsolationForest {
         trees: Vec<Tree>,
@@ -278,6 +305,7 @@ impl Model {
             Kind::DecisionTree => parse_decision_tree(object, num_features)?,
             Kind::RandomForest | Kind::ExtraTrees => parse_forest(object, num_features, kind)?,
             Kind::GradientBoostingClassifier => parse_gbc(object, num_features)?,
+            Kind::GradientBoostingRegressor => parse_gbr(object, num_features)?,
             Kind::IsolationForest => parse_isolation_forest(object, num_features)?,
             other => {
                 return Err(invalid_model(format!(
@@ -347,6 +375,7 @@ impl Model {
             Payload::DecisionTree { .. } => 1,
             Payload::Forest { trees } => trees.len(),
             Payload::GradientBoostingClassifier { stages, .. } => stages.iter().map(Vec::len).sum(),
+            Payload::GradientBoostingRegressor { trees, .. } => trees.len(),
             Payload::IsolationForest { trees, .. } => trees.len(),
         }
     }
@@ -368,6 +397,7 @@ impl Model {
     pub fn loss(&self) -> Option<&'static str> {
         match &self.payload {
             Payload::GradientBoostingClassifier { loss, .. } => Some(loss.as_str()),
+            Payload::GradientBoostingRegressor { loss, .. } => Some(loss.as_str()),
             _ => None,
         }
     }
@@ -377,8 +407,7 @@ fn invalid_model(message: impl Into<String>) -> Error {
     Error::InvalidModel(message.into())
 }
 
-const SUPPORTED_KINDS: &str =
-    "decision_tree, random_forest, extra_trees, gradient_boosting_classifier, isolation_forest";
+const SUPPORTED_KINDS: &str = "decision_tree, random_forest, extra_trees, gradient_boosting_classifier, gradient_boosting_regressor, isolation_forest";
 
 fn parse_kind(raw: &str) -> Result<Kind> {
     match raw {
@@ -386,6 +415,7 @@ fn parse_kind(raw: &str) -> Result<Kind> {
         "random_forest" => Ok(Kind::RandomForest),
         "extra_trees" => Ok(Kind::ExtraTrees),
         "gradient_boosting_classifier" => Ok(Kind::GradientBoostingClassifier),
+        "gradient_boosting_regressor" => Ok(Kind::GradientBoostingRegressor),
         "isolation_forest" => Ok(Kind::IsolationForest),
         other => {
             let lower = other.to_ascii_lowercase();
@@ -652,6 +682,75 @@ fn parse_forest(
         )?);
     }
     Ok((Some(task), classes, Payload::Forest { trees }))
+}
+
+fn parse_gbr(
+    object: &Map<String, Value>,
+    num_features: usize,
+) -> Result<(Option<Task>, Vec<ClassLabel>, Payload)> {
+    let label = Kind::GradientBoostingRegressor.as_str();
+    let loss_raw = object
+        .get("loss")
+        .ok_or_else(|| invalid_model(format!("{label} is missing required string `loss`")))?
+        .as_str()
+        .ok_or_else(|| invalid_model(format!("`{label}.loss` must be a string")))?;
+    let loss = match loss_raw {
+        "squared" => GbrLoss::Squared,
+        "absolute" => GbrLoss::Absolute,
+        "huber" => GbrLoss::Huber,
+        "quantile" => GbrLoss::Quantile,
+        other => {
+            return Err(invalid_model(format!(
+                "unsupported {label} loss `{other}` (supported: \"squared\", \"absolute\", \"huber\", \"quantile\")"
+            )))
+        }
+    };
+
+    let learning_rate = finite_f64(
+        object.get("learning_rate").ok_or_else(|| {
+            invalid_model(format!(
+                "{label} is missing required number `learning_rate`"
+            ))
+        })?,
+        &format!("{label}.learning_rate"),
+    )?;
+    let init_constant = finite_f64(
+        object.get("init_constant").ok_or_else(|| {
+            invalid_model(format!(
+                "{label} is missing required number `init_constant`"
+            ))
+        })?,
+        &format!("{label}.init_constant"),
+    )?;
+
+    let raw_trees = required_array(object, "trees", label)?;
+    if raw_trees.is_empty() {
+        return Err(invalid_model(format!(
+            "{label}: `trees` must contain at least one tree"
+        )));
+    }
+    let mut trees = Vec::with_capacity(raw_trees.len());
+    for (index, raw_tree) in raw_trees.iter().enumerate() {
+        trees.push(parse_tree(
+            raw_tree,
+            &format!("{label}.trees[{index}]"),
+            num_features,
+            None,
+            ValueDim::Exact(1),
+            false,
+        )?);
+    }
+
+    Ok((
+        Some(Task::Regression),
+        Vec::new(),
+        Payload::GradientBoostingRegressor {
+            loss,
+            learning_rate,
+            init_constant,
+            trees,
+        },
+    ))
 }
 
 /// Float32 epsilon (2^-23) used to clip prior probabilities before taking
