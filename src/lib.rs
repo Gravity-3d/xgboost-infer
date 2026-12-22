@@ -1,10 +1,20 @@
 //! Pure-Rust XGBoost inference.
 //!
-//! Loads XGBoost JSON model dumps (`gbtree` and `dart` boosters, numerical
-//! and categorical splits, text JSON as written by `Booster.save_model()`) and
-//! produces identical predictions without linking
-//! `libxgboost` (C++). Training stays in Python/C++; this crate only evaluates
-//! serialized trees. The only runtime dependencies are `serde` / `serde_json`.
+//! Loads XGBoost model dumps (`gbtree` and `dart` boosters, numerical and
+//! categorical splits) in both text JSON and binary UBJSON form, exactly as
+//! written by `Booster.save_model()`, and produces identical predictions
+//! without linking `libxgboost` (C++). Training stays in Python/C++; this
+//! crate only evaluates serialized trees. The only runtime dependencies are
+//! `serde` / `serde_json`.
+//!
+//! # Model formats
+//!
+//! [`Model::from_json`] and [`Model::from_file`] read the text-JSON dump;
+//! [`Model::from_ubjson`] and [`Model::from_file_ubj`] read the binary UBJSON
+//! dialect (big-endian integers, length-prefixed keys, strongly typed arrays)
+//! that `save_model(format='ubj')` writes. Both formats are decoded into the
+//! same value tree and validated by one shared path, so the UBJSON twin of a
+//! JSON dump yields bit-identical predictions.
 //!
 //! # Supported objectives
 //!
@@ -56,7 +66,8 @@
 //! # Ok::<(), xgboost_infer::Error>(())
 //! ```
 //!
-//! For models on disk use [`Model::from_file`] (it reads UTF-8 text JSON):
+//! For models on disk use [`Model::from_file`] (it reads UTF-8 text JSON);
+//! binary UBJSON dumps load with [`Model::from_file_ubj`]:
 //!
 //! ```no_run
 //! use xgboost_infer::{Model, Predictor};
@@ -73,6 +84,7 @@ pub mod ffi;
 pub mod model;
 pub mod predict;
 mod tree;
+mod ubj;
 
 #[cfg(test)]
 mod tests;

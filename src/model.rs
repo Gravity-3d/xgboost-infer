@@ -1,9 +1,11 @@
-//! XGBoost JSON model representation and parser.
+//! XGBoost model representation and parser.
 //!
-//! Parses the JSON produced by XGBoost's `save_model` (`gbtree` and `dart`
-//! boosters, numerical and categorical splits) and validates it eagerly so
-//! that prediction cannot fail on malformed model data. Unknown JSON fields
-//! are tolerated because the dump format evolves across XGBoost versions.
+//! Parses the dumps produced by XGBoost's `save_model` (`gbtree` and `dart`
+//! boosters, numerical and categorical splits) and validates them eagerly so
+//! that prediction cannot fail on malformed model data. Both the text-JSON
+//! and the binary UBJSON formats are decoded into one `serde_json::Value`
+//! tree and validated by a single shared path. Unknown JSON fields are
+//! tolerated because the dump format evolves across XGBoost versions.
 
 use std::path::Path;
 
@@ -38,14 +40,19 @@ pub struct Model {
     /// `binary:logistic` this is the logit of `base_score`; for
     /// `multi:softprob` it holds one raw margin per class.
     pub(crate) base_margins: Vec<f64>,
-    /// Per-tree dart drop weights (`weight_drop`). `None` for `gbtree`
-    /// boosters and for dart dumps without weights (implicitly all `1.0`).
+    /// Per-tree dart drop weights (`weight_drop`), quantized to f32 like
+    /// libxgboost stores them. `None` for `gbtree` boosters and for dart
+    /// dumps without weights (implicitly all `1.0`).
     pub(crate) tree_weights: Option<Vec<f64>>,
     pub(crate) trees: Vec<Tree>,
 }
 
 impl Model {
     /// Parse a model from an XGBoost `save_model` JSON dump string.
+    ///
+    /// This is the text-JSON format; the binary UBJSON dialect written by
+    /// `save_model(format='ubj')` loads through [`Model::from_ubjson`] and
+    /// shares this exact parsing path.
     ///
     /// The `gbtree` and `dart` gradient boosters are supported, including
     /// numerical and categorical splits. Returns [`Error::InvalidModel`] for
@@ -56,8 +63,43 @@ impl Model {
     pub fn from_json(s: &str) -> Result<Self> {
         let root: Value = serde_json::from_str(s)
             .map_err(|e| Error::InvalidModel(format!("malformed JSON: {e}")))?;
+        Self::from_value(&root)
+    }
 
-        let learner = require_field(&root, "learner", "")?;
+    /// Parse a model from an XGBoost `save_model` UBJSON binary dump.
+    ///
+    /// XGBoost's UBJSON dialect is big-endian: object keys are length-prefixed
+    /// byte strings and arrays are strongly typed with an explicit element
+    /// count. The document is decoded into the same value tree as the JSON
+    /// path and then validated by the identical field-extraction code, so a
+    /// `.ubj` dump written by the same `save_model` call yields predictions
+    /// that are bit-identical to the JSON dump.
+    ///
+    /// The entire input must be consumed: trailing bytes are rejected.
+    /// Malformed or truncated input reports [`Error::InvalidModel`] with the
+    /// failing byte offset and never panics.
+    pub fn from_ubjson(bytes: &[u8]) -> Result<Self> {
+        let root = crate::ubj::parse_ubjson(bytes)?;
+        Self::from_value(&root)
+    }
+
+    /// Load a model from an XGBoost UBJSON file on disk.
+    ///
+    /// Returns [`Error::Io`] if the file cannot be read and
+    /// [`Error::InvalidModel`] if its contents are not a valid model.
+    pub fn from_file_ubj<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::from_ubjson(&bytes)
+    }
+
+    /// Build a model from an already-parsed JSON value tree.
+    ///
+    /// Both text JSON ([`Model::from_json`]) and the binary UBJSON dialect
+    /// ([`Model::from_ubjson`]) are decoded into a `serde_json::Value` tree
+    /// first; this shared path guarantees identical field extraction and
+    /// validation for the two formats.
+    fn from_value(root: &Value) -> Result<Self> {
+        let learner = require_field(root, "learner", "")?;
 
         // learner.learner_model_param
         let params = require_field(learner, "learner_model_param", "learner")?;
@@ -148,7 +190,12 @@ impl Model {
         let tree_info = parse_tree_info(booster_model, tree_vals.len(), &model_path)?;
 
         // dart weight_drop: absent/null means every tree weighs 1.0; when
-        // present there must be exactly one weight per tree.
+        // present there must be exactly one weight per tree. libxgboost
+        // stores weight_drop as float32, so the values are quantized to f32
+        // exactly like split_conditions: JSON decimals are 7-digit f32
+        // round-trips while the UBJSON dialect carries the exact f32 bits,
+        // and only this shared quantization makes the two loaders produce
+        // bit-identical dart predictions.
         let tree_weights = match weight_drop_raw {
             None => None,
             Some(weights) => {
@@ -159,7 +206,7 @@ impl Model {
                         tree_vals.len()
                     )));
                 }
-                Some(weights)
+                Some(weights.into_iter().map(quantize_f32).collect())
             }
         };
 
@@ -219,6 +266,8 @@ impl Model {
     }
 
     /// Load a model from an XGBoost JSON file on disk.
+    ///
+    /// Text JSON only; for the binary UBJSON dump use [`Model::from_file_ubj`].
     ///
     /// Returns [`Error::Io`] if the file cannot be read and
     /// [`Error::InvalidModel`] if its contents are not a valid model.
