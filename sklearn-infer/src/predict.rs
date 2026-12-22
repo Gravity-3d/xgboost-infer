@@ -168,12 +168,102 @@ impl<'m> Predictor<'m> {
         })
     }
 
+    /// Decision function for a single row: raw scores for gradient boosting
+    /// classifiers, SAMME scores for AdaBoost classifiers, and
+    /// `score_samples - offset` for isolation forests.
+    ///
+    /// Binary gradient boosting / AdaBoost return a single value
+    /// (`decision_0`); multiclass returns one value per class; an isolation
+    /// forest returns a single value. Kinds without a decision function
+    /// (decision trees, forests, regressors) return [`Error::InvalidInput`].
+    pub fn decision_function_one(&self, row: &[f64]) -> Result<Vec<f64>> {
+        self.validate_row(row)?;
+        let width = self.decision_width()?;
+        let mut out = vec![0.0; width];
+        self.decision_into(row, &mut out);
+        Ok(out)
+    }
+
+    /// Decision function for a single row into caller-provided `out`,
+    /// returning the number of values written (`decision_width()`). Only the
+    /// leading slots are written, without allocating.
+    pub fn decision_function_one_into(&self, row: &[f64], out: &mut [f64]) -> Result<usize> {
+        self.validate_row(row)?;
+        let width = self.decision_width()?;
+        let slot = output_slot(out, width)?;
+        self.decision_into(row, slot);
+        Ok(width)
+    }
+
+    /// Decision function for a batch of rows; each output row has
+    /// `decision_width()` values (identical to
+    /// [`Predictor::decision_function_one`]).
+    pub fn decision_function_batch(&self, rows: &[&[f64]]) -> Result<Vec<Vec<f64>>> {
+        let width = self.decision_width()?;
+        let total = rows
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| Error::InvalidInput("batch output size overflows usize".to_string()))?;
+        let mut flat = vec![0.0; total];
+        let written = self.decision_function_batch_into(rows, &mut flat)?;
+        flat.truncate(written);
+        Ok(flat.chunks_exact(width).map(<[f64]>::to_vec).collect())
+    }
+
+    /// Decision function for a batch of rows into a flat row-major `out`
+    /// buffer, returning the total number of values written. Row `i` occupies
+    /// `out[i * k..(i + 1) * k]` where `k = decision_width()`.
+    pub fn decision_function_batch_into(&self, rows: &[&[f64]], out: &mut [f64]) -> Result<usize> {
+        let width = self.decision_width()?;
+        self.fill_batch(rows, out, width, |row, chunk| {
+            self.decision_into(row, chunk);
+        })
+    }
+
+    /// Anomaly score of a single row (isolation_forest only):
+    /// `-(2 ^ (-(sum_t / denominator)))` (negated paper score, schema 4.10).
+    ///
+    /// Returns [`Error::InvalidInput`] for every other model kind.
+    pub fn score_samples_one(&self, row: &[f64]) -> Result<f64> {
+        self.validate_row(row)?;
+        let (trees, denominator) = self.iso_parts()?;
+        Ok(iso_score(trees, denominator, row))
+    }
+
+    /// Anomaly score of a single row into `out[0]`, returning `1`. Only
+    /// `out[0]` is written, without allocating.
+    pub fn score_samples_one_into(&self, row: &[f64], out: &mut [f64]) -> Result<usize> {
+        self.validate_row(row)?;
+        let (trees, denominator) = self.iso_parts()?;
+        let slot = output_slot(out, 1)?;
+        slot[0] = iso_score(trees, denominator, row);
+        Ok(1)
+    }
+
+    /// Anomaly scores for a batch of rows (isolation_forest only), identical
+    /// to [`Predictor::score_samples_one`].
+    pub fn score_samples_batch(&self, rows: &[&[f64]]) -> Result<Vec<f64>> {
+        let mut flat = vec![0.0; rows.len()];
+        let written = self.score_samples_batch_into(rows, &mut flat)?;
+        flat.truncate(written);
+        Ok(flat)
+    }
+
+    /// Anomaly scores for a batch of rows into a flat `out` buffer (one value
+    /// per row), returning `rows.len()`.
+    pub fn score_samples_batch_into(&self, rows: &[&[f64]], out: &mut [f64]) -> Result<usize> {
+        let (trees, denominator) = self.iso_parts()?;
+        self.fill_batch(rows, out, 1, |row, chunk| {
+            chunk[0] = iso_score(trees, denominator, row);
+        })
+    }
+
     // ------------------------------------------------------------------
     // Internal helpers
     // ------------------------------------------------------------------
 
-    /// Width of `decision_function` output per row; `Err` for kinds without
-    /// one.
+    /// Width of `predict_proba` output per row; `Err` for kinds without
+    /// probabilities.
     fn proba_width(&self) -> Result<usize> {
         match &self.model.payload {
             Payload::DecisionTree { .. } | Payload::Forest { .. } => {
@@ -183,6 +273,25 @@ impl<'m> Predictor<'m> {
                     Err(unsupported("predict_proba", self.model))
                 }
             }
+            Payload::IsolationForest { .. } => Err(unsupported("predict_proba", self.model)),
+        }
+    }
+
+    /// Width of `decision_function` output per row; `Err` for kinds without
+    /// one.
+    fn decision_width(&self) -> Result<usize> {
+        match &self.model.payload {
+            Payload::IsolationForest { .. } => Ok(1),
+            _ => Err(unsupported("decision_function", self.model)),
+        }
+    }
+
+    fn iso_parts(&self) -> Result<(&[Tree], f64)> {
+        match &self.model.payload {
+            Payload::IsolationForest {
+                trees, denominator, ..
+            } => Ok((trees.as_slice(), *denominator)),
+            _ => Err(unsupported("score_samples", self.model)),
         }
     }
 
@@ -305,6 +414,7 @@ impl<'m> Predictor<'m> {
                     None
                 }
             }
+            Payload::IsolationForest { .. } => None,
         }
     }
 
@@ -316,8 +426,34 @@ impl<'m> Predictor<'m> {
         match &self.model.payload {
             Payload::DecisionTree { tree } => tree.scalar_leaf_value(tree.leaf(row)),
             Payload::Forest { trees } => forest_predict(trees, row),
+            Payload::IsolationForest {
+                trees,
+                denominator,
+                offset,
+            } => {
+                let decision = iso_score(trees, *denominator, row) - *offset;
+                if decision < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!("classifier payloads are handled by class_index"),
+        }
+    }
+
+    /// Decision values for a validated row; `out.len() == decision_width()`.
+    fn decision_into(&self, row: &[f64], out: &mut [f64]) {
+        match &self.model.payload {
+            Payload::IsolationForest {
+                trees,
+                denominator,
+                offset,
+            } => {
+                out[0] = iso_score(trees, *denominator, row) - *offset;
+            }
+            _ => unreachable!("decision_width checked that this kind has a decision function"),
         }
     }
 
@@ -419,6 +555,21 @@ fn forest_predict(trees: &[Tree], row: &[f64]) -> f64 {
         sum += tree.scalar_leaf_value(leaf);
     }
     sum / trees.len() as f64
+}
+
+/// Schema 4.10: per estimator (in order) walk to a leaf and read
+/// `iso_depth_term`; `score_samples = -(2 ^ (-(sum_t / denominator)))`.
+fn iso_score(trees: &[Tree], denominator: f64, row: &[f64]) -> f64 {
+    let mut sum_t = 0.0;
+    for tree in trees {
+        let leaf = tree.leaf(row);
+        let term = tree
+            .iso_depth_term
+            .as_ref()
+            .expect("isolation_forest trees always carry iso_depth_term")[leaf];
+        sum_t += term;
+    }
+    -(2.0f64.powf(-(sum_t / denominator)))
 }
 
 // ---------------------------------------------------------------------------

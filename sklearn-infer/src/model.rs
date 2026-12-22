@@ -170,15 +170,23 @@ pub(crate) struct Tree {
     /// Number of columns in `values` (row length in the schema).
     pub(crate) value_dim: usize,
     /// isolation_forest trees only: per-node `iso_depth_term`.
-    #[allow(dead_code)]
     pub(crate) iso_depth_term: Option<Vec<f64>>,
 }
 
 /// Kind-specific payload (schema section 2).
 #[derive(Debug, Clone)]
 pub(crate) enum Payload {
-    DecisionTree { tree: Tree },
-    Forest { trees: Vec<Tree> },
+    DecisionTree {
+        tree: Tree,
+    },
+    Forest {
+        trees: Vec<Tree>,
+    },
+    IsolationForest {
+        trees: Vec<Tree>,
+        denominator: f64,
+        offset: f64,
+    },
 }
 
 /// A parsed sklearn-infer/1 model.
@@ -246,6 +254,7 @@ impl Model {
         let (task, classes, payload) = match kind {
             Kind::DecisionTree => parse_decision_tree(object, num_features)?,
             Kind::RandomForest | Kind::ExtraTrees => parse_forest(object, num_features, kind)?,
+            Kind::IsolationForest => parse_isolation_forest(object, num_features)?,
             other => {
                 return Err(invalid_model(format!(
                     "kind `{}` is recognised by the schema but not supported by this build",
@@ -313,6 +322,7 @@ impl Model {
         match &self.payload {
             Payload::DecisionTree { .. } => 1,
             Payload::Forest { trees } => trees.len(),
+            Payload::IsolationForest { trees, .. } => trees.len(),
         }
     }
 
@@ -333,13 +343,14 @@ fn invalid_model(message: impl Into<String>) -> Error {
     Error::InvalidModel(message.into())
 }
 
-const SUPPORTED_KINDS: &str = "decision_tree, random_forest, extra_trees";
+const SUPPORTED_KINDS: &str = "decision_tree, random_forest, extra_trees, isolation_forest";
 
 fn parse_kind(raw: &str) -> Result<Kind> {
     match raw {
         "decision_tree" => Ok(Kind::DecisionTree),
         "random_forest" => Ok(Kind::RandomForest),
         "extra_trees" => Ok(Kind::ExtraTrees),
+        "isolation_forest" => Ok(Kind::IsolationForest),
         other => {
             let lower = other.to_ascii_lowercase();
             let hint = if lower.contains("hist") {
@@ -537,7 +548,6 @@ fn parse_classes(object: &Map<String, Value>) -> Result<Vec<ClassLabel>> {
 }
 
 /// Expected row width of a tree's `values` table.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 enum ValueDim {
     /// Every row must have exactly this length (classification K, regression 1).
@@ -606,6 +616,108 @@ fn parse_forest(
         )?);
     }
     Ok((Some(task), classes, Payload::Forest { trees }))
+}
+
+fn parse_isolation_forest(
+    object: &Map<String, Value>,
+    num_features: usize,
+) -> Result<(Option<Task>, Vec<ClassLabel>, Payload)> {
+    let label = Kind::IsolationForest.as_str();
+    let raw_trees = required_array(object, "trees", label)?;
+    if raw_trees.is_empty() {
+        return Err(invalid_model(format!(
+            "{label}: `trees` must contain at least one tree"
+        )));
+    }
+    let feature_maps: Option<Vec<Vec<u32>>> = match object.get("estimator_features") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let entries = value.as_array().ok_or_else(|| {
+                invalid_model(
+                    "`estimator_features` must be an array (one feature-index list per tree) or null",
+                )
+            })?;
+            if entries.len() != raw_trees.len() {
+                return Err(invalid_model(format!(
+                    "`estimator_features` has length {}, expected n_estimators = {} (one list per tree)",
+                    entries.len(),
+                    raw_trees.len()
+                )));
+            }
+            let mut maps: Vec<Vec<u32>> = Vec::with_capacity(entries.len());
+            for (tree_index, entry) in entries.iter().enumerate() {
+                let list = entry.as_array().ok_or_else(|| {
+                    invalid_model(format!(
+                        "estimator_features[{tree_index}] must be an array of feature indices"
+                    ))
+                })?;
+                if list.is_empty() {
+                    return Err(invalid_model(format!(
+                        "estimator_features[{tree_index}] must not be empty"
+                    )));
+                }
+                let mut map = Vec::with_capacity(list.len());
+                for (position, item) in list.iter().enumerate() {
+                    let context = format!("estimator_features[{tree_index}][{position}]");
+                    let feature = value_as_usize(item, &context)?;
+                    if feature >= num_features {
+                        return Err(invalid_model(format!(
+                            "{context} = {feature} is out of range for n_features = {num_features}"
+                        )));
+                    }
+                    map.push(u32::try_from(feature).map_err(|_| {
+                        invalid_model(format!(
+                            "{context} = {feature} exceeds the supported u32 range"
+                        ))
+                    })?);
+                }
+                maps.push(map);
+            }
+            Some(maps)
+        }
+    };
+
+    let mut trees = Vec::with_capacity(raw_trees.len());
+    for (tree_index, raw_tree) in raw_trees.iter().enumerate() {
+        let map = feature_maps
+            .as_ref()
+            .map(|maps| maps[tree_index].as_slice());
+        trees.push(parse_tree(
+            raw_tree,
+            &format!("{label}.trees[{tree_index}]"),
+            num_features,
+            map,
+            ValueDim::Any,
+            true,
+        )?);
+    }
+
+    let denominator = finite_f64(
+        object.get("denominator").ok_or_else(|| {
+            invalid_model("isolation_forest is missing required number `denominator`")
+        })?,
+        "denominator",
+    )?;
+    if denominator <= 0.0 {
+        return Err(invalid_model(format!(
+            "`denominator` must be positive (got {denominator})"
+        )));
+    }
+    let offset = finite_f64(
+        object
+            .get("offset")
+            .ok_or_else(|| invalid_model("isolation_forest is missing required number `offset`"))?,
+        "offset",
+    )?;
+    Ok((
+        None,
+        Vec::new(),
+        Payload::IsolationForest {
+            trees,
+            denominator,
+            offset,
+        },
+    ))
 }
 
 /// Parse and validate one TREE object (schema section 3).

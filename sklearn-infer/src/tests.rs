@@ -830,3 +830,363 @@ fn non_finite_json_literals_are_invalid_model() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// isolation_forest (schema 4.10)
+// ---------------------------------------------------------------------------
+
+/// Single-split isolation tree with the given leaf depth terms.
+fn iso_split_tree(
+    feature: i64,
+    threshold: f64,
+    missing_left: bool,
+    left_term: f64,
+    right_term: f64,
+) -> Value {
+    json!({
+        "left": [1, -1, -1],
+        "right": [2, -1, -1],
+        "feature": [feature, -1, -1],
+        "threshold": [threshold, -2.0, -2.0],
+        "missing_go_to_left": [missing_left, false, false],
+        "values": [[0.0], [1.0], [1.0]],
+        "iso_depth_term": [0.0, left_term, right_term],
+    })
+}
+
+fn iso_model(
+    n_features: usize,
+    trees: Vec<Value>,
+    estimator_features: Value,
+    denominator: f64,
+    offset: f64,
+) -> Value {
+    let mut model = envelope("isolation_forest", n_features);
+    model["trees"] = json!(trees);
+    model["estimator_features"] = estimator_features;
+    model["denominator"] = json!(denominator);
+    model["offset"] = json!(offset);
+    model
+}
+
+#[test]
+fn isolation_forest_score_decision_predict() {
+    let trees = vec![
+        iso_split_tree(0, 0.0, false, 1.0, 2.0),
+        iso_split_tree(1, 0.5, false, 1.5, 2.5),
+    ];
+    let value = iso_model(2, trees.clone(), json!(null), 2.0, 0.5);
+    let model = parse(&value);
+    assert_eq!(model.kind(), Kind::IsolationForest);
+    assert_eq!(model.task(), None);
+    assert!(!model.is_classifier());
+    assert!(!model.is_regressor());
+    assert_eq!(model.num_classes(), 1);
+    assert_eq!(model.num_trees(), 2);
+    let predictor = Predictor::new(&model);
+
+    // Row [0.0, 0.0]: tree0 left (0.0 <= 0.0) -> 1.0; tree1 left -> 1.5.
+    let expected_score = -(2.0f64.powf(-((1.0 + 1.5) / 2.0)));
+    let score = predictor.score_samples_one(&[0.0, 0.0]).unwrap();
+    assert_eq!(score, expected_score);
+    assert_eq!(
+        predictor.decision_function_one(&[0.0, 0.0]).unwrap(),
+        vec![expected_score - 0.5]
+    );
+    assert_eq!(predictor.predict_one(&[0.0, 0.0]).unwrap(), -1.0);
+
+    // Equality on the second tree's threshold goes LEFT: [0.0, 0.5] ties
+    // both roots and matches [0.0, 0.0].
+    assert_eq!(
+        predictor.score_samples_one(&[0.0, 0.5]).unwrap(),
+        expected_score
+    );
+
+    // -inf routes LEFT in both trees (same terms as the all-left row).
+    assert_eq!(
+        predictor
+            .score_samples_one(&[f64::NEG_INFINITY, f64::NEG_INFINITY])
+            .unwrap(),
+        expected_score
+    );
+
+    // offset = -0.5 (sklearn contamination="auto"): decision = score + 0.5.
+    let flipped = parse(&iso_model(2, trees.clone(), json!(null), 2.0, -0.5));
+    let flipped_predictor = Predictor::new(&flipped);
+    let flipped_decision = expected_score + 0.5;
+    assert!(flipped_decision > 0.0);
+    assert_eq!(
+        flipped_predictor
+            .decision_function_one(&[0.0, 0.0])
+            .unwrap(),
+        vec![flipped_decision]
+    );
+    assert_eq!(flipped_predictor.predict_one(&[0.0, 0.0]).unwrap(), 1.0);
+
+    // +inf routes RIGHT in both trees: terms 2.0 + 2.5.
+    let inf_score = -(2.0f64.powf(-((2.0 + 2.5) / 2.0)));
+    assert_eq!(
+        predictor
+            .score_samples_one(&[f64::INFINITY, f64::INFINITY])
+            .unwrap(),
+        inf_score
+    );
+    assert!(inf_score - 0.5 < 0.0);
+    assert_eq!(
+        predictor
+            .predict_one(&[f64::INFINITY, f64::INFINITY])
+            .unwrap(),
+        -1.0
+    );
+    assert!(inf_score + 0.5 > 0.0);
+    assert_eq!(
+        flipped_predictor
+            .predict_one(&[f64::INFINITY, f64::INFINITY])
+            .unwrap(),
+        1.0
+    );
+
+    // NaN routing follows missing_go_to_left per node: tree0 true -> left
+    // (1.0), tree1 false -> right (2.5).
+    let nan_trees = vec![
+        iso_split_tree(0, 0.0, true, 1.0, 2.0),
+        iso_split_tree(1, 0.5, false, 1.5, 2.5),
+    ];
+    let nan_model = parse(&iso_model(2, nan_trees, json!(null), 2.0, 0.5));
+    let nan_predictor = Predictor::new(&nan_model);
+    let nan_score = -(2.0f64.powf(-((1.0 + 2.5) / 2.0)));
+    assert_eq!(
+        nan_predictor
+            .score_samples_one(&[f64::NAN, f64::NAN])
+            .unwrap(),
+        nan_score
+    );
+
+    // Kinds without probabilities / labels reject those entry points.
+    expect_invalid_input(predictor.predict_proba_one(&[0.0, 0.0]), "predict_proba");
+    expect_invalid_input(predictor.predict_one_label(&[0.0, 0.0]), "classifiers");
+}
+
+#[test]
+fn isolation_forest_estimator_features_remap() {
+    // Tree 0 sees only feature 2 (local 0 -> global 2); tree 1 sees features
+    // [1, 0] (local 0 -> global 1, local 1 -> global 0).
+    let trees = vec![
+        iso_split_tree(0, 1.0, false, 1.0, 2.0),
+        iso_split_tree(1, 0.5, false, 1.5, 2.5),
+    ];
+    let value = iso_model(3, trees, json!([[2], [1, 0]]), 4.0, 0.0);
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+
+    // Row [0.25, 0.0, 5.0]: tree0 global feature 2 = 5.0 > 1.0 -> right (2.0);
+    // tree1 local 1 -> global feature 0 = 0.25 <= 0.5 -> left (1.5).
+    let expected = -(2.0f64.powf(-((2.0 + 1.5) / 4.0)));
+    assert_eq!(
+        predictor.score_samples_one(&[0.25, 0.0, 5.0]).unwrap(),
+        expected
+    );
+    assert_eq!(
+        predictor.decision_function_one(&[0.25, 0.0, 5.0]).unwrap(),
+        vec![expected]
+    );
+
+    // Row [0.25, 0.0, -5.0]: tree0 left (1.0) + tree1 left (1.5).
+    let left_left = -(2.0f64.powf(-((1.0 + 1.5) / 4.0)));
+    assert_eq!(
+        predictor.score_samples_one(&[0.25, 0.0, -5.0]).unwrap(),
+        left_left
+    );
+
+    // Row [10.0, 0.0, 5.0]: tree0 right (2.0) + tree1 right (2.5).
+    let right_right = -(2.0f64.powf(-((2.0 + 2.5) / 4.0)));
+    assert_eq!(
+        predictor.score_samples_one(&[10.0, 0.0, 5.0]).unwrap(),
+        right_right
+    );
+}
+
+#[test]
+fn isolation_forest_batch_and_into_apis() {
+    let trees = vec![
+        iso_split_tree(0, 0.0, false, 1.0, 2.0),
+        iso_split_tree(1, 0.5, false, 1.5, 2.5),
+    ];
+    let model = parse(&iso_model(2, trees, json!(null), 2.0, -0.4));
+    let predictor = Predictor::new(&model);
+    let rows: [&[f64]; 2] = [&[0.0, 0.0], &[1.0, 1.0]];
+    // Row 0: score - offset = -0.42045 + 0.4 < 0 -> -1. Row 1:
+    // -0.21022 + 0.4 >= 0 -> +1.
+    assert_eq!(predictor.predict_batch(&rows).unwrap(), vec![-1.0, 1.0]);
+    assert_eq!(
+        predictor.predict_batch(&rows).unwrap()[1],
+        predictor.predict_one(&[1.0, 1.0]).unwrap()
+    );
+
+    let scores = predictor.score_samples_batch(&rows).unwrap();
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0], predictor.score_samples_one(&[0.0, 0.0]).unwrap());
+    assert_eq!(scores[1], predictor.score_samples_one(&[1.0, 1.0]).unwrap());
+
+    let decisions = predictor.decision_function_batch(&rows).unwrap();
+    assert_eq!(decisions[0], vec![scores[0] + 0.4]);
+    assert_eq!(decisions[1], vec![scores[1] + 0.4]);
+
+    let mut flat = [9.0f64; 4];
+    assert_eq!(
+        predictor
+            .score_samples_batch_into(&rows, &mut flat)
+            .unwrap(),
+        2
+    );
+    assert_eq!(&flat[..2], &scores[..]);
+    assert_eq!(&flat[2..], &[9.0, 9.0]);
+
+    let mut decision_flat = [9.0f64; 4];
+    assert_eq!(
+        predictor
+            .decision_function_batch_into(&rows, &mut decision_flat)
+            .unwrap(),
+        2
+    );
+    assert_eq!(decision_flat[0], scores[0] + 0.4);
+    assert_eq!(decision_flat[1], scores[1] + 0.4);
+    assert_eq!(&decision_flat[2..], &[9.0, 9.0]);
+
+    let mut one = [9.0f64; 2];
+    assert_eq!(
+        predictor
+            .score_samples_one_into(&[1.0, 1.0], &mut one)
+            .unwrap(),
+        1
+    );
+    assert_eq!(one[0], scores[1]);
+    assert_eq!(one[1], 9.0);
+    assert_eq!(
+        predictor
+            .decision_function_one_into(&[1.0, 1.0], &mut one)
+            .unwrap(),
+        1
+    );
+    assert_eq!(one[0], scores[1] + 0.4);
+
+    expect_invalid_input(
+        predictor.decision_function_one_into(&[1.0, 1.0], &mut []),
+        "output buffer",
+    );
+    expect_invalid_input(
+        predictor.score_samples_one_into(&[1.0, 1.0], &mut []),
+        "output buffer",
+    );
+    expect_invalid_input(
+        predictor.score_samples_batch_into(&rows, &mut [0.0]),
+        "batch produces 2",
+    );
+}
+
+#[test]
+fn isolation_forest_guards() {
+    let base_trees = || vec![iso_split_tree(0, 0.0, false, 1.0, 2.0)];
+
+    // Missing / mis-sized iso_depth_term.
+    let mut t = iso_split_tree(0, 0.0, false, 1.0, 2.0);
+    t.as_object_mut().unwrap().remove("iso_depth_term");
+    assert_invalid_model(
+        &iso_model(2, vec![t], json!(null), 1.0, 0.5),
+        "iso_depth_term",
+    );
+
+    let mut t = iso_split_tree(0, 0.0, false, 1.0, 2.0);
+    t["iso_depth_term"] = json!([0.0, 1.0]);
+    assert_invalid_model(
+        &iso_model(2, vec![t], json!(null), 1.0, 0.5),
+        "iso_depth_term",
+    );
+
+    // estimator_features shape errors.
+    let trees = base_trees();
+    assert_invalid_model(
+        &iso_model(2, trees.clone(), json!([[0], [1]]), 1.0, 0.5),
+        "estimator_features",
+    );
+    assert_invalid_model(
+        &iso_model(2, trees.clone(), json!([[5]]), 1.0, 0.5),
+        "out of range for n_features",
+    );
+    assert_invalid_model(
+        &iso_model(2, trees.clone(), json!([null]), 1.0, 0.5),
+        "must be an array of feature indices",
+    );
+    assert_invalid_model(
+        &iso_model(2, trees.clone(), json!([[]]), 1.0, 0.5),
+        "must not be empty",
+    );
+    // Local feature 1 is out of range for an estimator_features entry of
+    // length 1.
+    let mut local_one = iso_split_tree(1, 0.0, false, 1.0, 2.0);
+    local_one["feature"] = json!([1, -1, -1]);
+    assert_invalid_model(
+        &iso_model(2, vec![local_one], json!([[0]]), 1.0, 0.5),
+        "estimator_features entry of length 1",
+    );
+
+    // denominator / offset guards.
+    assert_invalid_model(
+        &iso_model(2, trees.clone(), json!(null), 0.0, 0.5),
+        "positive",
+    );
+    assert_invalid_model(
+        &iso_model(2, trees.clone(), json!(null), -1.0, 0.5),
+        "positive",
+    );
+    let mut no_den = iso_model(2, trees.clone(), json!(null), 1.0, 0.5);
+    no_den.as_object_mut().unwrap().remove("denominator");
+    assert_invalid_model(&no_den, "denominator");
+    let mut no_offset = iso_model(2, trees.clone(), json!(null), 1.0, 0.5);
+    no_offset.as_object_mut().unwrap().remove("offset");
+    assert_invalid_model(&no_offset, "offset");
+
+    // Empty trees.
+    assert_invalid_model(
+        &iso_model(2, vec![], json!(null), 1.0, 0.5),
+        "at least one tree",
+    );
+
+    // values rows must still have uniform width.
+    let mut t = iso_split_tree(0, 0.0, false, 1.0, 2.0);
+    t["values"] = json!([[0.0], [1.0], [1.0, 2.0]]);
+    assert_invalid_model(
+        &iso_model(2, vec![t], json!(null), 1.0, 0.5),
+        "uniform row length",
+    );
+
+    // Non-finite binary literal in iso_depth_term.
+    let raw = r#"{"format":"sklearn-infer/1","kind":"isolation_forest","n_features":1,"feature_names":null,"trees":[{"left":[-1],"right":[-1],"feature":[-1],"threshold":[-2.0],"missing_go_to_left":[false],"values":[[0.0]],"iso_depth_term":[1e999]}],"estimator_features":null,"denominator":1.0,"offset":0.5}"#;
+    match Model::from_json(raw) {
+        Err(Error::InvalidModel(msg)) => {
+            assert!(
+                msg.contains("finite") || msg.contains("not valid JSON"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected InvalidModel, got {other:?}"),
+    }
+}
+
+#[test]
+fn decision_and_score_unsupported_on_non_isolation_kinds() {
+    let model = parse(&dt_cls_json());
+    let predictor = Predictor::new(&model);
+    expect_invalid_input(predictor.decision_function_one(&[0.0]), "decision_function");
+    expect_invalid_input(predictor.score_samples_one(&[0.0]), "score_samples");
+    expect_invalid_input(
+        predictor.decision_function_batch(&[&[0.0]]),
+        "decision_function",
+    );
+    expect_invalid_input(predictor.score_samples_batch(&[&[0.0]]), "score_samples");
+
+    let model = parse(&rf_reg_json());
+    let predictor = Predictor::new(&model);
+    expect_invalid_input(predictor.decision_function_one(&[0.0]), "decision_function");
+    expect_invalid_input(predictor.score_samples_one(&[0.0]), "score_samples");
+}
