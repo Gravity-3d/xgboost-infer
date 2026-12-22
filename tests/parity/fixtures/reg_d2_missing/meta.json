@@ -1,0 +1,12 @@
+{
+  "case": "reg_d2_missing",
+  "objective": "reg:squarederror",
+  "num_features": 5,
+  "num_classes": 0,
+  "base_score": "[-1.5842919E-1]",
+  "rows": 36,
+  "num_trees": 4,
+  "split_nodes_with_default_left": 6,
+  "total_split_nodes": 12,
+  "tolerance": 1e-06
+}
