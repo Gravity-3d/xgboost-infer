@@ -10,7 +10,7 @@ use crate::{Error, Model, Result};
 /// libxgboost's internal `DMatrix` representation.
 #[derive(Debug, Clone)]
 pub struct Predictor<'m> {
-    model: &'m Model,
+    pub(crate) model: &'m Model,
 }
 
 impl<'m> Predictor<'m> {
