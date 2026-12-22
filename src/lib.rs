@@ -1,7 +1,8 @@
 //! Pure-Rust XGBoost inference.
 //!
-//! Loads XGBoost JSON model dumps (`gbtree` booster, text JSON as written by
-//! `Booster.save_model()`) and produces identical predictions without linking
+//! Loads XGBoost JSON model dumps (`gbtree` and `dart` boosters, numerical
+//! and categorical splits, text JSON as written by `Booster.save_model()`) and
+//! produces identical predictions without linking
 //! `libxgboost` (C++). Training stays in Python/C++; this crate only evaluates
 //! serialized trees. The only runtime dependencies are `serde` / `serde_json`.
 //!
@@ -15,6 +16,14 @@
 //!
 //! Other objectives are rejected at parse time with a descriptive
 //! [`Error`] rather than silently guessing semantics.
+//!
+//! # Boosters and splits
+//!
+//! Both the `gbtree` booster (including `num_parallel_tree` random forests,
+//! whose trees are summed plainly) and the `dart` booster (whose trees are
+//! summed scaled by `weight_drop`) are supported. Categorical splits route a
+//! feature code present in the node's category set right and an unseen code
+//! left; NaN follows `default_left`.
 //!
 //! # Float fidelity
 //!
