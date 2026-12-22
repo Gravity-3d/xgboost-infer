@@ -32,7 +32,7 @@ Top-level object:
 | random_forest | task, classes?, trees: [TREE x n_estimators] (estimator order) |
 | extra_trees | task, classes?, trees: [TREE x n_estimators] |
 | gradient_boosting_classifier | classes, loss ("log_loss"|"exponential"), learning_rate, init_prior: [float x K], trees: [[TREE x K'] x n_stages] (stage-major; binary stages have exactly 1 tree) |
-| gradient_boosting_regressor | loss ("squared"|"absolute"|"huber"|"quantile"), learning_rate, init_constant: float, trees: [TREE x n_stages] |
+| gradient_boosting_regressor | loss ("squared_error"|"absolute_error"|"huber"|"quantile"), learning_rate, init_constant: float, trees: [TREE x n_stages] |
 | adaboost_classifier | classes, weights: [float x n_estimators], trees: [TREE x n_estimators] |
 | adaboost_regressor | weights: [float x n_estimators], trees: [TREE x n_estimators] |
 | isolation_forest | trees: [TREE x n_estimators], estimator_features: [[int x k] per tree] | null, denominator: float, offset: float |
