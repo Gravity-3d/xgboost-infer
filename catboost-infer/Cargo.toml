@@ -1,0 +1,18 @@
+[package]
+name = "catboost-infer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust CatBoost inference: load CatBoost JSON model dumps (oblivious trees) and predict with identical results - no libcatboost C++ dependency."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Gravity-3d/xgboost-infer"
+homepage = "https://github.com/Gravity-3d/xgboost-infer"
+documentation = "https://docs.rs/catboost-infer"
+keywords = ["catboost", "inference", "gradient-boosting", "machine-learning", "gbdt"]
+categories = ["algorithms", "science"]
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
