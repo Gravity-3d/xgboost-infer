@@ -213,6 +213,14 @@ impl GbrLoss {
 /// Kind-specific payload (schema section 2).
 #[derive(Debug, Clone)]
 pub(crate) enum Payload {
+    AdaBoostClassifier {
+        weights: Vec<f64>,
+        trees: Vec<Tree>,
+    },
+    AdaBoostRegressor {
+        weights: Vec<f64>,
+        trees: Vec<Tree>,
+    },
     DecisionTree {
         tree: Tree,
     },
@@ -302,17 +310,13 @@ impl Model {
         let feature_names = parse_feature_names(object, num_features)?;
 
         let (task, classes, payload) = match kind {
+            Kind::AdaBoostClassifier => parse_adaboost_classifier(object, num_features)?,
+            Kind::AdaBoostRegressor => parse_adaboost_regressor(object, num_features)?,
             Kind::DecisionTree => parse_decision_tree(object, num_features)?,
             Kind::RandomForest | Kind::ExtraTrees => parse_forest(object, num_features, kind)?,
             Kind::GradientBoostingClassifier => parse_gbc(object, num_features)?,
             Kind::GradientBoostingRegressor => parse_gbr(object, num_features)?,
             Kind::IsolationForest => parse_isolation_forest(object, num_features)?,
-            other => {
-                return Err(invalid_model(format!(
-                    "kind `{}` is recognised by the schema but not supported by this build",
-                    other.as_str()
-                )))
-            }
         };
 
         Ok(Model {
@@ -372,6 +376,8 @@ impl Model {
     /// gradient boosting this is the total across all stages and classes).
     pub fn num_trees(&self) -> usize {
         match &self.payload {
+            Payload::AdaBoostClassifier { trees, .. }
+            | Payload::AdaBoostRegressor { trees, .. } => trees.len(),
             Payload::DecisionTree { .. } => 1,
             Payload::Forest { trees } => trees.len(),
             Payload::GradientBoostingClassifier { stages, .. } => stages.iter().map(Vec::len).sum(),
@@ -407,10 +413,12 @@ fn invalid_model(message: impl Into<String>) -> Error {
     Error::InvalidModel(message.into())
 }
 
-const SUPPORTED_KINDS: &str = "decision_tree, random_forest, extra_trees, gradient_boosting_classifier, gradient_boosting_regressor, isolation_forest";
+const SUPPORTED_KINDS: &str = "decision_tree, random_forest, extra_trees, gradient_boosting_classifier, gradient_boosting_regressor, adaboost_classifier, adaboost_regressor, isolation_forest";
 
 fn parse_kind(raw: &str) -> Result<Kind> {
     match raw {
+        "adaboost_classifier" => Ok(Kind::AdaBoostClassifier),
+        "adaboost_regressor" => Ok(Kind::AdaBoostRegressor),
         "decision_tree" => Ok(Kind::DecisionTree),
         "random_forest" => Ok(Kind::RandomForest),
         "extra_trees" => Ok(Kind::ExtraTrees),
@@ -682,6 +690,91 @@ fn parse_forest(
         )?);
     }
     Ok((Some(task), classes, Payload::Forest { trees }))
+}
+
+fn parse_weights(object: &Map<String, Value>, label: &str) -> Result<Vec<f64>> {
+    let raw = required_array(object, "weights", label)?;
+    if raw.is_empty() {
+        return Err(invalid_model(format!(
+            "{label}: `weights` must contain at least one estimator weight"
+        )));
+    }
+    let mut weights = Vec::with_capacity(raw.len());
+    for (index, item) in raw.iter().enumerate() {
+        let weight = finite_f64(item, &format!("{label}.weights[{index}]"))?;
+        if weight <= 0.0 {
+            return Err(invalid_model(format!(
+                "{label}.weights[{index}] must be a positive estimator weight (got {weight})"
+            )));
+        }
+        weights.push(weight);
+    }
+    let total: f64 = weights.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err(invalid_model(format!(
+            "{label}: the sum of `weights` must be a positive finite number"
+        )));
+    }
+    Ok(weights)
+}
+
+fn parse_weighted_trees(
+    object: &Map<String, Value>,
+    num_features: usize,
+    label: &str,
+    weights: &[f64],
+    value_dim: usize,
+) -> Result<Vec<Tree>> {
+    let raw_trees = required_array(object, "trees", label)?;
+    if raw_trees.len() != weights.len() {
+        return Err(invalid_model(format!(
+            "{label}: `trees` has length {} but `weights` has length {} (one tree per weight, estimator order)",
+            raw_trees.len(),
+            weights.len()
+        )));
+    }
+    let mut trees = Vec::with_capacity(raw_trees.len());
+    for (index, raw_tree) in raw_trees.iter().enumerate() {
+        trees.push(parse_tree(
+            raw_tree,
+            &format!("{label}.trees[{index}]"),
+            num_features,
+            None,
+            ValueDim::Exact(value_dim),
+            false,
+        )?);
+    }
+    Ok(trees)
+}
+
+fn parse_adaboost_classifier(
+    object: &Map<String, Value>,
+    num_features: usize,
+) -> Result<(Option<Task>, Vec<ClassLabel>, Payload)> {
+    let label = Kind::AdaBoostClassifier.as_str();
+    let classes = parse_classes(object)?;
+    let k = classes.len();
+    let weights = parse_weights(object, label)?;
+    let trees = parse_weighted_trees(object, num_features, label, &weights, k)?;
+    Ok((
+        Some(Task::Classification),
+        classes,
+        Payload::AdaBoostClassifier { weights, trees },
+    ))
+}
+
+fn parse_adaboost_regressor(
+    object: &Map<String, Value>,
+    num_features: usize,
+) -> Result<(Option<Task>, Vec<ClassLabel>, Payload)> {
+    let label = Kind::AdaBoostRegressor.as_str();
+    let weights = parse_weights(object, label)?;
+    let trees = parse_weighted_trees(object, num_features, label, &weights, 1)?;
+    Ok((
+        Some(Task::Regression),
+        Vec::new(),
+        Payload::AdaBoostRegressor { weights, trees },
+    ))
 }
 
 fn parse_gbr(

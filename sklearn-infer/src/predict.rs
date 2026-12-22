@@ -273,10 +273,12 @@ impl<'m> Predictor<'m> {
                     Err(unsupported("predict_proba", self.model))
                 }
             }
-            Payload::GradientBoostingClassifier { .. } => Ok(self.model.classes.len()),
-            Payload::GradientBoostingRegressor { .. } | Payload::IsolationForest { .. } => {
-                Err(unsupported("predict_proba", self.model))
+            Payload::GradientBoostingClassifier { .. } | Payload::AdaBoostClassifier { .. } => {
+                Ok(self.model.classes.len())
             }
+            Payload::GradientBoostingRegressor { .. }
+            | Payload::AdaBoostRegressor { .. }
+            | Payload::IsolationForest { .. } => Err(unsupported("predict_proba", self.model)),
         }
     }
 
@@ -284,7 +286,7 @@ impl<'m> Predictor<'m> {
     /// one.
     fn decision_width(&self) -> Result<usize> {
         match &self.model.payload {
-            Payload::GradientBoostingClassifier { .. } => {
+            Payload::GradientBoostingClassifier { .. } | Payload::AdaBoostClassifier { .. } => {
                 let classes = self.model.classes.len();
                 Ok(if classes == 2 { 1 } else { classes })
             }
@@ -444,7 +446,28 @@ impl<'m> Predictor<'m> {
                 };
                 Some(index)
             }
-            Payload::GradientBoostingRegressor { .. } | Payload::IsolationForest { .. } => None,
+            Payload::AdaBoostClassifier { weights, trees } => {
+                let classes = self.model.classes.len();
+                let index = if classes == 2 {
+                    let decision = ada_binary_decision(weights, trees, row);
+                    // Strict d > 0 -> classes[1] else classes[0].
+                    if decision > 0.0 {
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    let mut stack = [0.0f64; STACK_CLASSES];
+                    let mut heap = Vec::new();
+                    let decision = scratch(&mut stack, &mut heap, classes);
+                    ada_multi_decision_into(weights, trees, row, decision);
+                    argmax_first(decision)
+                };
+                Some(index)
+            }
+            Payload::GradientBoostingRegressor { .. }
+            | Payload::AdaBoostRegressor { .. }
+            | Payload::IsolationForest { .. } => None,
         }
     }
 
@@ -462,6 +485,7 @@ impl<'m> Predictor<'m> {
                 trees,
                 ..
             } => gbr_predict(*learning_rate, *init_constant, trees, row),
+            Payload::AdaBoostRegressor { weights, trees } => ada_reg_predict(weights, trees, row),
             Payload::IsolationForest {
                 trees,
                 denominator,
@@ -494,6 +518,13 @@ impl<'m> Predictor<'m> {
                     gbc_multi_raw_into(*learning_rate, init_raw, stages, row, out);
                 }
             }
+            Payload::AdaBoostClassifier { weights, trees } => {
+                if out.len() == 1 {
+                    out[0] = ada_binary_decision(weights, trees, row);
+                } else {
+                    ada_multi_decision_into(weights, trees, row, out);
+                }
+            }
             Payload::IsolationForest {
                 trees,
                 denominator,
@@ -521,6 +552,9 @@ impl<'m> Predictor<'m> {
                 init_raw,
                 stages,
             } => gbc_proba_into(*loss, *learning_rate, init_raw, stages, row, out),
+            Payload::AdaBoostClassifier { weights, trees } => {
+                ada_proba_into(weights, trees, row, out)
+            }
             _ => unreachable!("proba_width checked that this kind produces probabilities"),
         }
     }
@@ -702,6 +736,110 @@ fn gbr_predict(learning_rate: f64, init_constant: f64, trees: &[Tree], row: &[f6
         raw += learning_rate * tree.scalar_leaf_value(leaf);
     }
     raw
+}
+
+/// Per-tree predicted class index for AdaBoost classifier trees: argmax-first
+/// of the leaf class-proportion row (sklearn `estimator.predict`).
+#[inline]
+fn ada_tree_class(tree: &Tree, row: &[f64]) -> usize {
+    let leaf = tree.leaf(row);
+    argmax_first(tree.leaf_values(leaf))
+}
+
+/// Schema 4.8 binary decision, mirroring sklearn op order exactly:
+/// `d = (-(acc0 / norm)) + (acc1 / norm)` where `acc_c` is the sum of weights
+/// of trees predicting class c and `norm = sum(weights)`.
+fn ada_binary_decision(weights: &[f64], trees: &[Tree], row: &[f64]) -> f64 {
+    let mut acc0 = 0.0;
+    let mut acc1 = 0.0;
+    for (tree, &weight) in trees.iter().zip(weights) {
+        if ada_tree_class(tree, row) == 0 {
+            acc0 += weight;
+        } else {
+            acc1 += weight;
+        }
+    }
+    let norm: f64 = weights.iter().sum();
+    -(acc0 / norm) + (acc1 / norm)
+}
+
+/// Schema 4.8 multiclass decision: per estimator in order add `+w` to the
+/// predicted class column and `-w / (K - 1)` to every other column, then
+/// divide every column by `sum(weights)`.
+fn ada_multi_decision_into(weights: &[f64], trees: &[Tree], row: &[f64], out: &mut [f64]) {
+    let k = out.len();
+    out.fill(0.0);
+    let divisor = (k - 1) as f64;
+    for (tree, &weight) in trees.iter().zip(weights) {
+        let predicted = ada_tree_class(tree, row);
+        let penalty = weight / divisor;
+        for (class_index, slot) in out.iter_mut().enumerate() {
+            if class_index == predicted {
+                *slot += weight;
+            } else {
+                *slot -= penalty;
+            }
+        }
+    }
+    let norm: f64 = weights.iter().sum();
+    for slot in out.iter_mut() {
+        *slot /= norm;
+    }
+}
+
+/// Schema 4.8 probabilities: binary `softmax([-d, d] / 2)`, i.e.
+/// `p1 = expit(d)` and `p0 = 1 - p1`; multiclass max-shift softmax over
+/// `decision / (K - 1)`.
+fn ada_proba_into(weights: &[f64], trees: &[Tree], row: &[f64], out: &mut [f64]) {
+    let k = out.len();
+    if k == 2 {
+        let decision = ada_binary_decision(weights, trees, row);
+        let p1 = expit(decision);
+        out[0] = 1.0 - p1;
+        out[1] = p1;
+    } else {
+        ada_multi_decision_into(weights, trees, row, out);
+        let divisor = (k - 1) as f64;
+        for slot in out.iter_mut() {
+            *slot /= divisor;
+        }
+        softmax_into(out);
+    }
+}
+
+/// Schema 4.9 weighted median: sort per-tree predictions by value (stable),
+/// cumulative sum of weights in sorted order, first index with
+/// `cumsum >= 0.5 * total weight` where total is the final cumulative sum
+/// (sklearn `weight_cdf[:, -1]`).
+fn ada_reg_predict(weights: &[f64], trees: &[Tree], row: &[f64]) -> f64 {
+    let count = trees.len();
+    let mut stack = [(0.0f64, 0.0f64); STACK_CLASSES];
+    let mut heap: Vec<(f64, f64)> = Vec::new();
+    let pairs: &mut [(f64, f64)] = if count <= STACK_CLASSES {
+        &mut stack[..count]
+    } else {
+        heap.resize(count, (0.0, 0.0));
+        heap.as_mut_slice()
+    };
+    for (index, (tree, &weight)) in trees.iter().zip(weights).enumerate() {
+        let leaf = tree.leaf(row);
+        pairs[index] = (tree.scalar_leaf_value(leaf), weight);
+    }
+    // Leaf values are validated finite, so total_cmp is a total order; the
+    // sort is stable (value-stable tie handling).
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f64 = pairs.iter().fold(0.0, |acc, pair| acc + pair.1);
+    let threshold = 0.5 * total;
+    let mut cumsum = 0.0;
+    for &(prediction, weight) in pairs.iter() {
+        cumsum += weight;
+        if cumsum >= threshold {
+            return prediction;
+        }
+    }
+    // Unreachable for validated positive finite weights (the final cumsum
+    // equals `total >= 0.5 * total`); keep a safe fallback.
+    pairs.last().map_or(0.0, |pair| pair.0)
 }
 
 /// Schema 4.10: per estimator (in order) walk to a leaf and read

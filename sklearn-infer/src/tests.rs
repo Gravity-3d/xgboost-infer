@@ -1938,3 +1938,462 @@ fn gradient_boosting_regressor_guards() {
         other => panic!("expected InvalidModel, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// adaboost_classifier (schema 4.8) / adaboost_regressor (schema 4.9)
+// ---------------------------------------------------------------------------
+
+fn ada_cls_model(
+    n_features: usize,
+    classes: Vec<i64>,
+    weights: Vec<f64>,
+    trees: Vec<Value>,
+) -> Value {
+    let mut model = envelope("adaboost_classifier", n_features);
+    model["classes"] = json!(classes);
+    model["weights"] = json!(weights);
+    model["trees"] = json!(trees);
+    model
+}
+
+fn ada_reg_model(n_features: usize, weights: Vec<f64>, trees: Vec<Value>) -> Value {
+    let mut model = envelope("adaboost_regressor", n_features);
+    model["weights"] = json!(weights);
+    model["trees"] = json!(trees);
+    model
+}
+
+fn ada_binary_split_trees() -> Vec<Value> {
+    vec![
+        leaf_tree(vec![0.9, 0.1]),
+        leaf_tree(vec![0.2, 0.8]),
+        split_tree(0, 0.5, false, vec![0.7, 0.3], vec![0.1, 0.9]),
+    ]
+}
+
+#[test]
+fn adaboost_classifier_binary_decision_proba_predict() {
+    // weights [1.0, 2.0, 0.5]; trees predict [0, 1, split].
+    let value = ada_cls_model(1, vec![0, 1], vec![1.0, 2.0, 0.5], ada_binary_split_trees());
+    let model = parse(&value);
+    assert_eq!(model.kind(), Kind::AdaBoostClassifier);
+    assert_eq!(model.task(), Some(Task::Classification));
+    assert_eq!(model.num_classes(), 2);
+    assert_eq!(model.num_trees(), 3);
+    let predictor = Predictor::new(&model);
+    let norm = 1.0 + 2.0 + 0.5;
+
+    // Row [0.0]: split tree goes left (pred 0) -> acc0 = 1.0 + 0.5, acc1 = 2.0.
+    // decision = -(acc0 / norm) + (acc1 / norm), exactly in that op order.
+    let d_left = -(1.5f64 / norm) + (2.0f64 / norm);
+    assert_eq!(
+        predictor.decision_function_one(&[0.0]).unwrap(),
+        vec![d_left]
+    );
+    let p1 = test_expit(d_left);
+    assert_eq!(
+        predictor.predict_proba_one(&[0.0]).unwrap(),
+        vec![1.0 - p1, p1]
+    );
+    assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1.0);
+
+    // Row [1.0]: split tree goes right (pred 1) -> acc0 = 1.0, acc1 = 2.5.
+    let d_right = -(1.0f64 / norm) + (2.5f64 / norm);
+    assert_eq!(
+        predictor.decision_function_one(&[1.0]).unwrap(),
+        vec![d_right]
+    );
+    let p1_right = test_expit(d_right);
+    assert_eq!(
+        predictor.predict_proba_one(&[1.0]).unwrap(),
+        vec![1.0 - p1_right, p1_right]
+    );
+    assert_eq!(predictor.predict_one(&[1.0]).unwrap(), 1.0);
+
+    // Row [0.5] ties the split threshold -> LEFT, same as [0.0].
+    assert_eq!(
+        predictor.decision_function_one(&[0.5]).unwrap(),
+        vec![d_left]
+    );
+
+    // Weights tilted toward class 0 -> negative decision -> classes[0].
+    let tilted = parse(&ada_cls_model(
+        1,
+        vec![0, 1],
+        vec![2.0, 1.0, 0.5],
+        ada_binary_split_trees(),
+    ));
+    let tilted_predictor = Predictor::new(&tilted);
+    let tilted_norm = 2.0 + 1.0 + 0.5;
+    let d_tilted = -(2.5f64 / tilted_norm) + (1.0f64 / tilted_norm);
+    assert!(d_tilted < 0.0);
+    assert_eq!(
+        tilted_predictor.decision_function_one(&[0.0]).unwrap(),
+        vec![d_tilted]
+    );
+    assert_eq!(tilted_predictor.predict_one(&[0.0]).unwrap(), 0.0);
+    assert_eq!(
+        tilted_predictor
+            .predict_one_label(&[0.0])
+            .unwrap()
+            .to_string(),
+        "0"
+    );
+
+    // Strict d > 0: when d == 0.0 exactly the prediction is classes[0].
+    let tie = parse(&ada_cls_model(
+        1,
+        vec![10, 20],
+        vec![1.0, 1.0],
+        vec![leaf_tree(vec![0.9, 0.1]), leaf_tree(vec![0.2, 0.8])],
+    ));
+    let tie_predictor = Predictor::new(&tie);
+    assert_eq!(
+        tie_predictor.decision_function_one(&[0.0]).unwrap(),
+        vec![0.0]
+    );
+    assert_eq!(
+        tie_predictor.predict_proba_one(&[0.0]).unwrap(),
+        vec![0.5, 0.5]
+    );
+    assert_eq!(tie_predictor.predict_one(&[0.0]).unwrap(), 10.0);
+}
+
+#[test]
+fn adaboost_classifier_multiclass_decision_proba_predict() {
+    // weights [1.0, 2.0, 0.5]; per-tree argmax predictions [0, 2, 1].
+    let value = ada_cls_model(
+        1,
+        vec![0, 1, 2],
+        vec![1.0, 2.0, 0.5],
+        vec![
+            leaf_tree(vec![0.9, 0.05, 0.05]),
+            leaf_tree(vec![0.1, 0.1, 0.8]),
+            leaf_tree(vec![0.2, 0.7, 0.1]),
+        ],
+    );
+    let model = parse(&value);
+    assert_eq!(model.num_classes(), 3);
+    let predictor = Predictor::new(&model);
+    let norm = 3.5;
+    // Pin accumulation per estimator in order:
+    //   tree0 (+1, -0.5, -0.5), tree1 (-1, -1, +2), tree2 (-0.25, +0.5, -0.25)
+    //   => acc = [-0.25, -1.0, 1.25]; decision = acc / 3.5.
+    let expected_decision = vec![-0.25 / norm, -1.0 / norm, 1.25 / norm];
+    let decision = predictor.decision_function_one(&[0.0]).unwrap();
+    assert_eq!(decision, expected_decision);
+
+    // Proba: max-shift softmax over decision / (K - 1).
+    let scaled: Vec<f64> = expected_decision.iter().map(|d| d / 2.0).collect();
+    let max = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let exps: Vec<f64> = scaled.iter().map(|value| (value - max).exp()).collect();
+    let sum: f64 = exps.iter().sum();
+    let expected_proba: Vec<f64> = exps.iter().map(|e| e / sum).collect();
+    let proba = predictor.predict_proba_one(&[0.0]).unwrap();
+    assert_eq!(proba, expected_proba);
+    assert!((proba.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+    // argmax-first over decision -> class 2.
+    assert_eq!(argmax(&expected_decision), 2);
+    assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 2.0);
+    assert_eq!(
+        predictor.predict_one_label(&[0.0]).unwrap().to_string(),
+        "2"
+    );
+}
+
+#[test]
+fn adaboost_classifier_batch_and_into_apis() {
+    // weights [1.5, 2.0, 0.5] (norm 4.0): row [0.0] -> d = 0.0 (class 0,
+    // strict >); row [1.0] -> acc0 = 1.5, acc1 = 2.5 -> d = 0.25 (class 1).
+    let value = ada_cls_model(1, vec![0, 1], vec![1.5, 2.0, 0.5], ada_binary_split_trees());
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+    let rows: [&[f64]; 2] = [&[0.0], &[1.0]];
+    let d0 = -(2.0f64 / 4.0) + (2.0f64 / 4.0);
+    let d1 = -(1.5f64 / 4.0) + (2.5f64 / 4.0);
+    assert_eq!(d0, 0.0);
+    assert_eq!(d1, 0.25);
+
+    assert_eq!(predictor.predict_batch(&rows).unwrap(), vec![0.0, 1.0]);
+    assert_eq!(
+        predictor.decision_function_batch(&rows).unwrap(),
+        vec![vec![d0], vec![d1]]
+    );
+    let mut decision_flat = [9.0f64; 4];
+    assert_eq!(
+        predictor
+            .decision_function_batch_into(&rows, &mut decision_flat)
+            .unwrap(),
+        2
+    );
+    assert_eq!(&decision_flat[..2], &[d0, d1]);
+    assert_eq!(&decision_flat[2..], &[9.0, 9.0]);
+
+    let p1 = test_expit(d1);
+    let proba = predictor.predict_proba_batch(&rows).unwrap();
+    assert_eq!(proba, vec![vec![0.5, 0.5], vec![1.0 - p1, p1]]);
+    let mut proba_flat = [9.0f64; 6];
+    assert_eq!(
+        predictor
+            .predict_proba_batch_into(&rows, &mut proba_flat)
+            .unwrap(),
+        4
+    );
+    assert_eq!(&proba_flat[..4], &[0.5, 0.5, 1.0 - p1, p1]);
+    assert_eq!(&proba_flat[4..], &[9.0, 9.0]);
+
+    let mut proba_one = [9.0f64; 3];
+    assert_eq!(
+        predictor
+            .predict_proba_one_into(&[0.0], &mut proba_one)
+            .unwrap(),
+        2
+    );
+    assert_eq!(&proba_one[..2], &[0.5, 0.5]);
+    assert_eq!(proba_one[2], 9.0);
+
+    let mut decision_one = [9.0f64; 2];
+    assert_eq!(
+        predictor
+            .decision_function_one_into(&[1.0], &mut decision_one)
+            .unwrap(),
+        1
+    );
+    assert_eq!(decision_one[0], d1);
+    assert_eq!(decision_one[1], 9.0);
+
+    expect_invalid_input(
+        predictor.predict_proba_one_into(&[0.0], &mut [0.0]),
+        "output buffer",
+    );
+    expect_invalid_input(
+        predictor.decision_function_batch_into(&rows, &mut [0.0]),
+        "batch produces 2",
+    );
+
+    // Multiclass decision batch has width K = 3.
+    let multi = parse(&ada_cls_model(
+        1,
+        vec![0, 1, 2],
+        vec![1.0, 2.0, 0.5],
+        vec![
+            leaf_tree(vec![0.9, 0.05, 0.05]),
+            leaf_tree(vec![0.1, 0.1, 0.8]),
+            leaf_tree(vec![0.2, 0.7, 0.1]),
+        ],
+    ));
+    let multi_predictor = Predictor::new(&multi);
+    let batch = multi_predictor.decision_function_batch(&rows).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].len(), 3);
+    assert_eq!(batch[0], batch[1]);
+    let mut flat = [9.0f64; 8];
+    assert_eq!(
+        multi_predictor
+            .decision_function_batch_into(&rows, &mut flat)
+            .unwrap(),
+        6
+    );
+    assert_eq!(&flat[6..], &[9.0, 9.0]);
+    expect_invalid_input(
+        multi_predictor.decision_function_batch_into(&rows, &mut [0.0; 5]),
+        "batch produces 6",
+    );
+}
+
+#[test]
+fn adaboost_classifier_rejects_nan_and_inf() {
+    let model = parse(&ada_cls_model(
+        1,
+        vec![0, 1],
+        vec![1.0, 1.0],
+        vec![leaf_tree(vec![0.9, 0.1]), leaf_tree(vec![0.2, 0.8])],
+    ));
+    let predictor = Predictor::new(&model);
+    expect_invalid_input(
+        predictor.predict_one(&[f64::NAN]),
+        "does not accept missing values",
+    );
+    expect_invalid_input(
+        predictor.predict_proba_one(&[f64::NAN]),
+        "does not accept missing values",
+    );
+    expect_invalid_input(
+        predictor.decision_function_one(&[f64::NAN]),
+        "does not accept missing values",
+    );
+    expect_invalid_input(predictor.predict_one(&[f64::INFINITY]), "infinity");
+    expect_invalid_input(
+        predictor.predict_proba_one(&[f64::NEG_INFINITY]),
+        "infinity",
+    );
+    expect_invalid_input(
+        predictor.predict_batch(&[&[0.0], &[f64::NAN]]),
+        "does not accept missing values",
+    );
+}
+
+#[test]
+fn adaboost_regressor_weighted_median() {
+    // Weights [1, 1, 2], predictions [10, 1, 5]: sorted (1, w=1), (5, w=2),
+    // (10, w=1); cumsum 1, 3, 4; total 4; threshold 2 -> first >= 2 is 5.0.
+    let value = ada_reg_model(
+        1,
+        vec![1.0, 1.0, 2.0],
+        vec![
+            leaf_tree(vec![10.0]),
+            leaf_tree(vec![1.0]),
+            leaf_tree(vec![5.0]),
+        ],
+    );
+    let model = parse(&value);
+    assert_eq!(model.kind(), Kind::AdaBoostRegressor);
+    assert_eq!(model.task(), Some(Task::Regression));
+    assert_eq!(model.num_classes(), 1);
+    assert_eq!(model.num_trees(), 3);
+    let predictor = Predictor::new(&model);
+    assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 5.0);
+
+    // Weights [1, 1, 1], predictions [3, 1, 2]: sorted (1,1), (2,1), (3,1);
+    // cumsum 1, 2, 3; total 3; threshold 1.5 -> first >= 1.5 is 2.0.
+    let value = ada_reg_model(
+        1,
+        vec![1.0, 1.0, 1.0],
+        vec![
+            leaf_tree(vec![3.0]),
+            leaf_tree(vec![1.0]),
+            leaf_tree(vec![2.0]),
+        ],
+    );
+    let model = parse(&value);
+    assert_eq!(Predictor::new(&model).predict_one(&[0.0]).unwrap(), 2.0);
+
+    // Exact boundary: cumsum == 0.5 * total selects that index (>=).
+    // Weights [1, 1], predictions [5, 1]: sorted (1,1), (5,1); cumsum 1, 2;
+    // total 2; threshold 1 -> 1.0, regardless of estimator order.
+    for trees in [
+        vec![leaf_tree(vec![5.0]), leaf_tree(vec![1.0])],
+        vec![leaf_tree(vec![1.0]), leaf_tree(vec![5.0])],
+    ] {
+        let value = ada_reg_model(1, vec![1.0, 1.0], trees);
+        let model = parse(&value);
+        assert_eq!(Predictor::new(&model).predict_one(&[0.0]).unwrap(), 1.0);
+    }
+
+    // Tied predictions: weights [0.5, 0.5, 1.0], predictions [2, 9, 2]:
+    // sorted (2, 0.5), (2, 0.5), (9, 1); cumsum 0.5, 1.0, 2.0; total 2;
+    // threshold 1.0 -> 2.0.
+    let value = ada_reg_model(
+        1,
+        vec![0.5, 0.5, 1.0],
+        vec![
+            leaf_tree(vec![2.0]),
+            leaf_tree(vec![9.0]),
+            leaf_tree(vec![2.0]),
+        ],
+    );
+    let model = parse(&value);
+    assert_eq!(Predictor::new(&model).predict_one(&[0.0]).unwrap(), 2.0);
+
+    // Per-row tree predictions follow routing: weights [3, 1, 2], trees
+    // [split f0 <= 0 -> 1.0 else 10.0, 5.0, 2.0].
+    // Row [0.5]: preds [10, 5, 2] -> sorted (2,2), (5,1), (10,3);
+    // cumsum 2, 3, 6; total 6; threshold 3 -> 5.0.
+    // Row [-1.0]/[0.0]: preds [1, 5, 2] -> sorted (1,3), (2,2), (5,1);
+    // cumsum 3, 5, 6; total 6; threshold 3 -> 1.0 (first cumsum == 3).
+    let value = ada_reg_model(
+        1,
+        vec![3.0, 1.0, 2.0],
+        vec![
+            split_tree(0, 0.0, false, vec![1.0], vec![10.0]),
+            leaf_tree(vec![5.0]),
+            leaf_tree(vec![2.0]),
+        ],
+    );
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+    assert_eq!(predictor.predict_one(&[0.5]).unwrap(), 5.0);
+    assert_eq!(predictor.predict_one(&[-1.0]).unwrap(), 1.0);
+    assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1.0);
+
+    // Batch agrees with per-row prediction and supports into-buffers.
+    let rows: [&[f64]; 2] = [&[0.0], &[0.5]];
+    assert_eq!(predictor.predict_batch(&rows).unwrap(), vec![1.0, 5.0]);
+    let mut flat = [9.0f64; 4];
+    assert_eq!(predictor.predict_batch_into(&rows, &mut flat).unwrap(), 2);
+    assert_eq!(&flat[..2], &[1.0, 5.0]);
+    assert_eq!(&flat[2..], &[9.0, 9.0]);
+    expect_invalid_input(
+        predictor.predict_batch_into(&rows, &mut [0.0]),
+        "batch produces 2",
+    );
+
+    // AdaBoost regressor rejects NaN and inf and has no probability /
+    // decision outputs.
+    expect_invalid_input(
+        predictor.predict_one(&[f64::NAN]),
+        "does not accept missing values",
+    );
+    expect_invalid_input(predictor.predict_one(&[f64::INFINITY]), "infinity");
+    expect_invalid_input(predictor.predict_proba_one(&[0.0]), "predict_proba");
+    expect_invalid_input(predictor.decision_function_one(&[0.0]), "decision_function");
+    expect_invalid_input(predictor.score_samples_one(&[0.0]), "score_samples");
+    expect_invalid_input(predictor.predict_one_label(&[0.0]), "classifiers");
+}
+
+#[test]
+fn adaboost_guards() {
+    let reg_tree = || vec![leaf_tree(vec![1.0])];
+    let cls_tree = || vec![leaf_tree(vec![0.9, 0.1])];
+
+    // trees / weights length mismatch.
+    assert_invalid_model(
+        &ada_cls_model(1, vec![0, 1], vec![1.0, 2.0], cls_tree()),
+        "length 1",
+    );
+    assert_invalid_model(&ada_reg_model(1, vec![1.0], vec![]), "length 0");
+
+    // weights guards.
+    assert_invalid_model(
+        &ada_cls_model(1, vec![0, 1], vec![], vec![]),
+        "at least one estimator weight",
+    );
+    assert_invalid_model(
+        &ada_cls_model(1, vec![0, 1], vec![0.0], cls_tree()),
+        "must be a positive estimator weight",
+    );
+    assert_invalid_model(
+        &ada_reg_model(1, vec![-1.0], reg_tree()),
+        "must be a positive estimator weight",
+    );
+    let mut non_number = ada_reg_model(1, vec![1.0], reg_tree());
+    non_number["weights"] = json!(["heavy"]);
+    assert_invalid_model(&non_number, "must be a number");
+    let mut no_weights = ada_reg_model(1, vec![1.0], reg_tree());
+    no_weights.as_object_mut().unwrap().remove("weights");
+    assert_invalid_model(&no_weights, "weights");
+    let mut no_trees = ada_cls_model(1, vec![0, 1], vec![1.0], cls_tree());
+    no_trees.as_object_mut().unwrap().remove("trees");
+    assert_invalid_model(&no_trees, "trees");
+
+    // classes guards for the classifier.
+    let mut no_classes = ada_cls_model(1, vec![0, 1], vec![1.0], cls_tree());
+    no_classes.as_object_mut().unwrap().remove("classes");
+    assert_invalid_model(&no_classes, "classes");
+    assert_invalid_model(
+        &ada_cls_model(1, vec![0], vec![1.0], cls_tree()),
+        "at least 2",
+    );
+
+    // Value row widths: classifier trees carry K proportions, regressor
+    // trees carry one leaf value.
+    assert_invalid_model(
+        &ada_cls_model(1, vec![0, 1], vec![1.0], vec![leaf_tree(vec![1.0])]),
+        "expected 2 value columns",
+    );
+    assert_invalid_model(
+        &ada_reg_model(1, vec![1.0], vec![leaf_tree(vec![1.0, 2.0])]),
+        "expected 1 value columns",
+    );
+}
