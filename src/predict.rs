@@ -10,7 +10,7 @@ use crate::{Error, Model, Result};
 /// libxgboost's internal `DMatrix` representation.
 #[derive(Debug, Clone)]
 pub struct Predictor<'m> {
-    model: &'m Model,
+    pub(crate) model: &'m Model,
 }
 
 impl<'m> Predictor<'m> {
@@ -70,9 +70,14 @@ impl<'m> Predictor<'m> {
             }
             ObjectiveKind::MultiSoftprob => {
                 let mut margins = self.model.base_margins.clone();
-                for tree in &self.model.trees {
+                for (i, tree) in self.model.trees.iter().enumerate() {
+                    let leaf = tree.predict(&quantized);
+                    let contribution = match &self.model.tree_weights {
+                        Some(weights) => weights[i] * leaf,
+                        None => leaf,
+                    };
                     // parse validates class_id < num_classes == margins.len()
-                    margins[tree.class_id()] += tree.predict(&quantized);
+                    margins[tree.class_id()] += contribution;
                 }
                 Ok(softmax(&margins))
             }
@@ -93,8 +98,20 @@ impl<'m> Predictor<'m> {
 
     fn sum_trees(&self, quantized_row: &[f64]) -> f64 {
         let mut sum = 0.0;
-        for tree in &self.model.trees {
-            sum += tree.predict(quantized_row);
+        match &self.model.tree_weights {
+            // Plain gbtree / rf: sum every tree once, preserving the exact
+            // floating-point accumulation order.
+            None => {
+                for tree in &self.model.trees {
+                    sum += tree.predict(quantized_row);
+                }
+            }
+            // dart: each tree contribution is scaled by its weight_drop entry.
+            Some(weights) => {
+                for (tree, weight) in self.model.trees.iter().zip(weights.iter()) {
+                    sum += weight * tree.predict(quantized_row);
+                }
+            }
         }
         sum
     }

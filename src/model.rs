@@ -1,9 +1,11 @@
-//! XGBoost JSON model representation and parser.
+//! XGBoost model representation and parser.
 //!
-//! Parses the JSON produced by XGBoost's `save_model` (`gbtree` booster) and
-//! validates it eagerly so that prediction cannot fail on malformed model
-//! data. Unknown JSON fields are tolerated because the dump format evolves
-//! across XGBoost versions.
+//! Parses the dumps produced by XGBoost's `save_model` (`gbtree` and `dart`
+//! boosters, numerical and categorical splits) and validates them eagerly so
+//! that prediction cannot fail on malformed model data. Both the text-JSON
+//! and the binary UBJSON formats are decoded into one `serde_json::Value`
+//! tree and validated by a single shared path. Unknown JSON fields are
+//! tolerated because the dump format evolves across XGBoost versions.
 
 use std::path::Path;
 
@@ -38,21 +40,67 @@ pub struct Model {
     /// `binary:logistic` this is the logit of `base_score`; for
     /// `multi:softprob` it holds one raw margin per class.
     pub(crate) base_margins: Vec<f64>,
+    /// Per-tree dart drop weights (`weight_drop`), quantized to f32 like
+    /// libxgboost stores them. `None` for `gbtree` boosters and for dart
+    /// dumps without weights (implicitly all `1.0`).
+    pub(crate) tree_weights: Option<Vec<f64>>,
+    pub(crate) feature_names: Vec<String>,
     pub(crate) trees: Vec<Tree>,
 }
 
 impl Model {
     /// Parse a model from an XGBoost `save_model` JSON dump string.
     ///
-    /// Only the `gbtree` gradient booster is supported. Returns
-    /// [`Error::InvalidModel`] for malformed JSON, missing or ill-typed
-    /// required fields, unsupported boosters/objectives/categorical splits,
-    /// inconsistent node arrays or out-of-range tree references.
+    /// This is the text-JSON format; the binary UBJSON dialect written by
+    /// `save_model(format='ubj')` loads through [`Model::from_ubjson`] and
+    /// shares this exact parsing path.
+    ///
+    /// The `gbtree` and `dart` gradient boosters are supported, including
+    /// numerical and categorical splits. Returns [`Error::InvalidModel`] for
+    /// malformed JSON, missing or ill-typed required fields, unsupported
+    /// boosters/objectives, malformed categorical split metadata or dart
+    /// `weight_drop` arrays, inconsistent node arrays or out-of-range tree
+    /// references.
     pub fn from_json(s: &str) -> Result<Self> {
         let root: Value = serde_json::from_str(s)
             .map_err(|e| Error::InvalidModel(format!("malformed JSON: {e}")))?;
+        Self::from_value(&root)
+    }
 
-        let learner = require_field(&root, "learner", "")?;
+    /// Parse a model from an XGBoost `save_model` UBJSON binary dump.
+    ///
+    /// XGBoost's UBJSON dialect is big-endian: object keys are length-prefixed
+    /// byte strings and arrays are strongly typed with an explicit element
+    /// count. The document is decoded into the same value tree as the JSON
+    /// path and then validated by the identical field-extraction code, so a
+    /// `.ubj` dump written by the same `save_model` call yields predictions
+    /// that are bit-identical to the JSON dump.
+    ///
+    /// The entire input must be consumed: trailing bytes are rejected.
+    /// Malformed or truncated input reports [`Error::InvalidModel`] with the
+    /// failing byte offset and never panics.
+    pub fn from_ubjson(bytes: &[u8]) -> Result<Self> {
+        let root = crate::ubj::parse_ubjson(bytes)?;
+        Self::from_value(&root)
+    }
+
+    /// Load a model from an XGBoost UBJSON file on disk.
+    ///
+    /// Returns [`Error::Io`] if the file cannot be read and
+    /// [`Error::InvalidModel`] if its contents are not a valid model.
+    pub fn from_file_ubj<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::from_ubjson(&bytes)
+    }
+
+    /// Build a model from an already-parsed JSON value tree.
+    ///
+    /// Both text JSON ([`Model::from_json`]) and the binary UBJSON dialect
+    /// ([`Model::from_ubjson`]) are decoded into a `serde_json::Value` tree
+    /// first; this shared path guarantees identical field extraction and
+    /// validation for the two formats.
+    fn from_value(root: &Value) -> Result<Self> {
+        let learner = require_field(root, "learner", "")?;
 
         // learner.learner_model_param
         let params = require_field(learner, "learner_model_param", "learner")?;
@@ -87,26 +135,104 @@ impl Model {
             }
         };
 
-        // learner.gradient_booster
+        // learner.feature_names: optional; absent/null/empty means the model
+        // was saved without feature names (named prediction then errors).
+        let feature_names = match learner.as_object().and_then(|o| o.get("feature_names")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut names = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let s = item.as_str().ok_or_else(|| {
+                        Error::InvalidModel(format!(
+                            "`learner.feature_names[{i}]` must be a string, got {item}"
+                        ))
+                    })?;
+                    names.push(s.to_string());
+                }
+                names
+            }
+            Some(other) => {
+                return Err(Error::InvalidModel(format!(
+                    "field `learner.feature_names` must be an array, got {other}"
+                )));
+            }
+        };
+
+        // learner.gradient_booster: `gbtree` (plain / rf) or `dart`, which
+        // wraps the same gbtree model payload under `gbtree` and adds
+        // per-tree `weight_drop`.
         let booster = require_field(learner, "gradient_booster", "learner")?;
-        let booster_name = require_str(booster, "name", "learner.gradient_booster")?;
-        if booster_name != "gbtree" {
-            return Err(Error::InvalidModel(
-                "only gbtree is supported in v0.1".to_string(),
-            ));
-        }
-        let booster_model = require_field(booster, "model", "learner.gradient_booster")?;
-        let model_path = "learner.gradient_booster.model";
-        let trees_val = require_field(booster_model, "trees", model_path)?;
+        let booster_path = "learner.gradient_booster";
+        let booster_name = require_str(booster, "name", booster_path)?;
+        let (booster_model, model_path, weight_drop_raw) = match booster_name {
+            "gbtree" => (
+                require_field(booster, "model", booster_path)?,
+                join_path(booster_path, "model"),
+                None,
+            ),
+            "dart" => {
+                let gbtree_path = join_path(booster_path, "gbtree");
+                let gbtree = require_field(booster, "gbtree", booster_path)?;
+                if !gbtree.is_object() {
+                    return Err(Error::InvalidModel(format!(
+                        "field `{gbtree_path}` must be an object"
+                    )));
+                }
+                if let Some(inner_name) = gbtree.as_object().and_then(|o| o.get("name")) {
+                    if !inner_name.is_null() && inner_name.as_str() != Some("gbtree") {
+                        return Err(Error::InvalidModel(format!(
+                            "field `{gbtree_path}.name` must be `gbtree` for a dart booster"
+                        )));
+                    }
+                }
+                let model_path = join_path(&gbtree_path, "model");
+                let model = require_field(gbtree, "model", &gbtree_path)?;
+                let weight_drop = match booster.as_object().and_then(|o| o.get("weight_drop")) {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => Some(parse_f64_array(
+                        raw,
+                        &join_path(booster_path, "weight_drop"),
+                    )?),
+                };
+                (model, model_path, weight_drop)
+            }
+            other => {
+                return Err(Error::InvalidModel(format!(
+                    "unsupported booster `{other}` (only gbtree and dart are supported)"
+                )));
+            }
+        };
+        let trees_val = require_field(booster_model, "trees", &model_path)?;
         let tree_vals = trees_val.as_array().ok_or_else(|| {
             Error::InvalidModel(format!(
                 "field `{}` must be an array",
-                join_path(model_path, "trees")
+                join_path(&model_path, "trees")
             ))
         })?;
 
         // tree_info is optional in old dumps; default every tree to class 0.
-        let tree_info = parse_tree_info(booster_model, tree_vals.len(), model_path)?;
+        let tree_info = parse_tree_info(booster_model, tree_vals.len(), &model_path)?;
+
+        // dart weight_drop: absent/null means every tree weighs 1.0; when
+        // present there must be exactly one weight per tree. libxgboost
+        // stores weight_drop as float32, so the values are quantized to f32
+        // exactly like split_conditions: JSON decimals are 7-digit f32
+        // round-trips while the UBJSON dialect carries the exact f32 bits,
+        // and only this shared quantization makes the two loaders produce
+        // bit-identical dart predictions.
+        let tree_weights = match weight_drop_raw {
+            None => None,
+            Some(weights) => {
+                if weights.len() != tree_vals.len() {
+                    return Err(Error::InvalidModel(format!(
+                        "`{booster_path}.weight_drop` has length {}, expected {} (one per tree)",
+                        weights.len(),
+                        tree_vals.len()
+                    )));
+                }
+                Some(weights.into_iter().map(quantize_f32).collect())
+            }
+        };
 
         // Objective-specific configuration of class count and base margins.
         let mut num_classes = 0usize;
@@ -158,11 +284,15 @@ impl Model {
             objective: objective_name,
             objective_kind,
             base_margins,
+            tree_weights,
+            feature_names,
             trees,
         })
     }
 
     /// Load a model from an XGBoost JSON file on disk.
+    ///
+    /// Text JSON only; for the binary UBJSON dump use [`Model::from_file_ubj`].
     ///
     /// Returns [`Error::Io`] if the file cannot be read and
     /// [`Error::InvalidModel`] if its contents are not a valid model.
@@ -329,6 +459,18 @@ fn parse_i64_array(value: &Value, path: &str) -> Result<Vec<i64>> {
     Ok(out)
 }
 
+fn parse_optional_array<T>(
+    tree: &Value,
+    key: &str,
+    ctx: &str,
+    parse: fn(&Value, &str) -> Result<Vec<T>>,
+) -> Result<Option<Vec<T>>> {
+    match tree.as_object().and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => Ok(Some(parse(raw, &join_path(ctx, key))?)),
+    }
+}
+
 fn parse_f64_array(value: &Value, path: &str) -> Result<Vec<f64>> {
     let arr = value
         .as_array()
@@ -399,7 +541,7 @@ fn parse_tree(value: &Value, index: usize, num_features: usize, class_id: usize)
         &ctx,
     )?;
 
-    // split_type: 0 = numerical; 1 = categorical (unsupported in v0.1).
+    // split_type: 0 = numerical threshold, 1 = categorical set membership.
     let split_type = match value.as_object().and_then(|o| o.get("split_type")) {
         None | Some(Value::Null) => vec![0i32; num_nodes],
         Some(raw) => {
@@ -408,10 +550,117 @@ fn parse_tree(value: &Value, index: usize, num_features: usize, class_id: usize)
             arr
         }
     };
-    if split_type.iter().any(|&ty| ty != 0) {
-        return Err(Error::InvalidModel(
-            "categorical splits are not supported in v0.1".to_string(),
-        ));
+    for (i, &ty) in split_type.iter().enumerate() {
+        if ty != 0 && ty != 1 {
+            return Err(Error::InvalidModel(format!(
+                "`{ctx}.split_type[{i}]` = {ty} is unsupported (only 0 = numerical and 1 = categorical splits are supported)"
+            )));
+        }
+    }
+
+    // Categorical split metadata: the four arrays are present-or-absent
+    // together (absent is legal only when no categorical split node exists).
+    let cat_nodes_raw = parse_optional_array(value, "categories_nodes", &ctx, parse_i32_array)?;
+    let cat_segments_raw =
+        parse_optional_array(value, "categories_segments", &ctx, parse_i64_array)?;
+    let cat_sizes_raw = parse_optional_array(value, "categories_sizes", &ctx, parse_i64_array)?;
+    let cat_codes_raw = parse_optional_array(value, "categories", &ctx, parse_i64_array)?;
+
+    let present_flags = [
+        cat_nodes_raw.is_some(),
+        cat_segments_raw.is_some(),
+        cat_sizes_raw.is_some(),
+        cat_codes_raw.is_some(),
+    ];
+    if present_flags.iter().any(|&p| p) && !present_flags.iter().all(|&p| p) {
+        return Err(Error::InvalidModel(format!(
+            "`{ctx}` categorical category arrays (categories_nodes, categories_segments, categories_sizes, categories) must be present or absent together"
+        )));
+    }
+    let has_categorical_split = split_type.contains(&1);
+    let mut categories: Vec<Option<Vec<i64>>> = vec![None; num_nodes];
+    match (
+        cat_nodes_raw,
+        cat_segments_raw,
+        cat_sizes_raw,
+        cat_codes_raw,
+    ) {
+        (None, None, None, None) => {
+            if has_categorical_split {
+                return Err(Error::InvalidModel(format!(
+                    "`{ctx}` has a categorical split node (split_type = 1) but is missing categorical category arrays (categories_nodes, categories_segments, categories_sizes, categories)"
+                )));
+            }
+        }
+        (Some(cat_nodes), Some(cat_segments), Some(cat_sizes), Some(cat_codes)) => {
+            if cat_nodes.len() != cat_segments.len() || cat_nodes.len() != cat_sizes.len() {
+                return Err(Error::InvalidModel(format!(
+                    "`{ctx}` categorical arrays have mismatched lengths (categories_nodes = {}, categories_segments = {}, categories_sizes = {})",
+                    cat_nodes.len(),
+                    cat_segments.len(),
+                    cat_sizes.len()
+                )));
+            }
+            for (k, &code) in cat_codes.iter().enumerate() {
+                if code < 0 {
+                    return Err(Error::InvalidModel(format!(
+                        "`{ctx}.categories[{k}]` = {code} is negative (categorical codes must be >= 0)"
+                    )));
+                }
+            }
+            for k in 0..cat_nodes.len() {
+                let raw_node = cat_nodes[k];
+                if raw_node < 0 || raw_node as usize >= num_nodes {
+                    return Err(Error::InvalidModel(format!(
+                        "`{ctx}.categories_nodes[{k}]` = {raw_node} is out of range for a tree with {num_nodes} nodes"
+                    )));
+                }
+                let node = raw_node as usize;
+                if split_type[node] == 0 {
+                    return Err(Error::InvalidModel(format!(
+                        "`{ctx}.categories_nodes[{k}]` = {node} points at a numerical node (split_type = 0); categorical category entries must belong to categorical split nodes"
+                    )));
+                }
+                if categories[node].is_some() {
+                    return Err(Error::InvalidModel(format!(
+                        "`{ctx}.categories_nodes[{k}]` = {node} is listed more than once"
+                    )));
+                }
+                let segment = cat_segments[k];
+                let size = cat_sizes[k];
+                let bounds = if segment < 0 || size < 0 {
+                    None
+                } else {
+                    usize::try_from(segment).ok().and_then(|lo| {
+                        usize::try_from(size)
+                            .ok()
+                            .and_then(|len| lo.checked_add(len))
+                            .map(|end| (lo, end))
+                    })
+                };
+                let (lo, end) = bounds
+                    .filter(|&(_, end)| end <= cat_codes.len())
+                    .ok_or_else(|| {
+                        Error::InvalidModel(format!(
+                            "`{ctx}` categorical entry {k} is out of bounds (segment = {segment}, size = {size}, categories length = {})",
+                            cat_codes.len()
+                        ))
+                    })?;
+                categories[node] = Some(cat_codes[lo..end].to_vec());
+            }
+            for (i, &ty) in split_type.iter().enumerate() {
+                if ty == 1 && categories[i].is_none() {
+                    return Err(Error::InvalidModel(format!(
+                        "`{ctx}` categorical split node {i} (split_type = 1) has no entry in categories_nodes"
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(Error::InvalidModel(format!(
+                "`{ctx}` categorical category arrays (categories_nodes, categories_segments, categories_sizes, categories) must be present or absent together"
+            )));
+        }
     }
 
     // tree_param is optional; validate the fields whose values we rely on.
@@ -520,13 +769,16 @@ fn parse_tree(value: &Value, index: usize, num_features: usize, class_id: usize)
 
     let default_left = default_left_raw.into_iter().map(|v| v != 0).collect();
     let split_conditions = split_conditions_raw.into_iter().map(quantize_f32).collect();
+    let split_types: Vec<u8> = split_type.into_iter().map(|ty| ty as u8).collect();
 
     Ok(Tree::new(
         left_children,
         right_children,
         default_left,
+        split_types,
         split_indices,
         split_conditions,
+        categories,
         class_id,
     ))
 }

@@ -1,0 +1,11 @@
+{
+  "case": "binary",
+  "lightgbm_version": "4.7.0",
+  "objective": "binary",
+  "num_features": 5,
+  "num_classes": 1,
+  "rows": 32,
+  "num_trees": 10,
+  "best_iteration": null,
+  "tolerance": 1e-06
+}

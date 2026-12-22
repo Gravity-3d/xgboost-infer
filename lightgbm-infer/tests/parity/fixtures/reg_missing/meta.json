@@ -1,0 +1,11 @@
+{
+  "case": "reg_missing",
+  "lightgbm_version": "4.7.0",
+  "objective": "regression",
+  "num_features": 5,
+  "num_classes": 1,
+  "rows": 38,
+  "num_trees": 8,
+  "best_iteration": null,
+  "tolerance": 1e-06
+}

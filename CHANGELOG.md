@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-22
+
+### Added
+
+- `dart` booster support: the `weight_drop` array is applied per tree
+  (missing/empty `weight_drop` is treated as all-1.0); weights are
+  quantized to `f32` exactly as `libxgboost` stores them.
+  `rf`-style dumps
+  (`num_parallel_tree > 1`, booster stays `gbtree`) verified - they are the
+  plain sum over all trees.
+- Categorical splits (`split_type == 1`): category code lists parsed from
+  `categories_nodes` / `categories_segments` / `categories_sizes` /
+  `categories`. In-list codes route RIGHT, unseen codes LEFT, and NaN
+  follows the node's `default_left` - matching `libxgboost` exactly.
+- UBJSON model loading: `Model::from_ubjson(bytes)` and
+  `Model::from_file_ubj(path)` parse XGBoost's binary `save_model` dumps
+  (the big-endian UBJSON dialect; fields map 1:1 to the JSON format).
+  Predictions are bit-identical to the JSON loader across every committed
+  fixture twin. `Model::from_file` remains text-JSON only.
+- Named-feature prediction: `Model::feature_names()` plus
+  `Predictor::predict_one_named` / `Predictor::predict_one_multi_named`
+  accept `(name, value)` pairs in any order. Unknown names are rejected
+  with `Error::InvalidInput`; a model feature with no provided value
+  behaves exactly like a missing value (NaN routing via `default_left`).
+- WebAssembly: `wasm32-unknown-unknown` builds verified (`WASM.md`);
+  the in-memory APIs (`from_json` / `from_ubjson`) are the supported path
+  on wasm (no filesystem).
+- Parity floor raised to 16 cases / 633 rows (adds `binary_dart`,
+  `binary_rf`, `binary_categorical`, and `.ubj` twins for every 3.2.0
+  case; all verified against libxgboost 3.2.0).
+
+### Changed
+
+- The repository is now a Cargo workspace: the root `xgboost-infer` package
+  plus the new sibling crate `lightgbm-infer` (LightGBM text-model
+  inference, zero runtime dependencies). Packaging is unchanged -
+  `cargo package -p xgboost-infer` still ships exactly the xgboost-infer
+  files.
+
+### Notes
+
+- Additive release: no public API from 0.1.0 changed.
+- MSRV: Rust 1.74. License: MIT OR Apache-2.0.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added
@@ -52,3 +96,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - License: MIT OR Apache-2.0. Not affiliated with the XGBoost project.
 
 [0.1.0]: https://github.com/Gravity-3d/xgboost-infer/releases/tag/v0.1.0
+[0.2.0]: https://github.com/Gravity-3d/xgboost-infer/releases/tag/v0.2.0

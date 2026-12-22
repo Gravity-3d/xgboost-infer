@@ -1,0 +1,11 @@
+{
+  "case": "multiclass",
+  "lightgbm_version": "4.7.0",
+  "objective": "multiclass",
+  "num_features": 5,
+  "num_classes": 3,
+  "rows": 40,
+  "num_trees": 15,
+  "best_iteration": null,
+  "tolerance": 1e-06
+}
