@@ -14,9 +14,20 @@ categories = ["algorithms", "science"]
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
-# NOTE: intentionally zero [dependencies] - the LightGBM text model format is
-# parsed by hand; this crate is dependency-free at runtime.
+[dependencies]
+# Optional parallel batch prediction (OFF by default). The default feature set
+# has zero runtime dependencies; the LightGBM text model format is parsed by
+# hand.
+rayon = { version = "1", optional = true }
+
+[features]
+parallel = ["dep:rayon"]
 
 [dev-dependencies]
 # Test-only: parses tests/parity/fixtures/*/meta.json. Not a runtime dependency.
 serde_json = "1"
+criterion = "0.5"
+
+[[bench]]
+name = "predict"
+harness = false
