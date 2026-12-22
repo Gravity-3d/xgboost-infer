@@ -37,7 +37,7 @@ lto = true
 codegen-units = 1
 
 [workspace]
-members = ["lightgbm-infer", "catboost-infer"]
+members = ["lightgbm-infer", "catboost-infer", "sklearn-infer"]
 # bench-ffi is a standalone FFI-measurement crate (own lockfile); excluded so
 # workspace-wide cargo commands ignore it.
 exclude = ["bench-ffi"]

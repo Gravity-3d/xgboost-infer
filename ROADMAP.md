@@ -1,7 +1,8 @@
 # Roadmap
 
-Directions for `xgboost-infer`, `lightgbm-infer`, and `catboost-infer` after
-the 0.1 inference cores. This is a direction sketch, not a commitment.
+Directions for `xgboost-infer`, `lightgbm-infer`, `catboost-infer`, and
+`sklearn-infer` after the 0.1 inference cores. This is a direction
+sketch, not a commitment.
 
 ## Shipped in xgboost-infer 0.2.0 (was v1.1)
 
@@ -36,11 +37,17 @@ the 0.1 inference cores. This is a direction sketch, not a commitment.
 * **External-baseline benchmarks** - BENCHMARKS.md now compares against
   the libxgboost / lib_lightgbm C APIs and the official Python APIs on the
   same fixtures, plus batch-scaling tables (1-10000 rows).
+## Shipped (wave 7 - sklearn-infer)
+
+* **sklearn-infer 0.1.0** - fourth sibling crate: pure-Rust inference for
+  DecisionTree/RandomForest/ExtraTrees/IsolationForest/GradientBoosting/
+  AdaBoost via the pinned custom exporter schema `sklearn-infer/1` (30
+  parity fixtures, 1398 rows vs scikit-learn 1.7.2). HistGradientBoosting
+  refused by design. Not yet published to crates.io (publish pending
+  maintainer push + CI).
+
 ## Ideas
 
-* **sklearn-infer** - the same pure-Rust inference treatment for
-  scikit-learn GBDT models, as a fourth sibling crate; planned as the
-  next wave (needs a pinnable dump contract).
 * **More boosters/objectives** - `gblinear`, ranking objectives, regression
   variants, on either crate, as fixtures and contracts get pinned.
 * **Vector-leaf models** - `size_leaf_vector > 1` (currently rejected with a

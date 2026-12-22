@@ -1,0 +1,1 @@
+{"classes":[0,1],"feature_names":null,"format":"sklearn-infer/1","kind":"adaboost_classifier","n_features":4,"trees":[{"feature":[0,-1,-1],"left":[1,-1,-1],"missing_go_to_left":[false,false,false],"right":[2,-1,-1],"threshold":[0.002371069509536028,-2.0,-2.0],"values":[[0.477272727272728,0.5227272727272735],[1.0,0.0],[0.0,1.0]]}],"weights":[1.0]}

@@ -1,0 +1,18 @@
+{
+  "case": "gbr_squared",
+  "sklearn_version": "1.7.2",
+  "kind": "gradient_boosting_regressor",
+  "task": "regression",
+  "num_features": 4,
+  "num_classes": 1,
+  "rows": 48,
+  "num_trees": 8,
+  "tolerance": 1e-06,
+  "checks": [
+    "predict"
+  ],
+  "columns": [
+    "predict"
+  ],
+  "expect_error": null
+}

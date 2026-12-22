@@ -1,0 +1,24 @@
+{
+  "case": "dt_inf",
+  "sklearn_version": "1.7.2",
+  "kind": "decision_tree",
+  "task": "classification",
+  "num_features": 4,
+  "num_classes": 3,
+  "rows": 2,
+  "num_trees": 1,
+  "tolerance": 1e-06,
+  "checks": [
+    "predict",
+    "predict_proba"
+  ],
+  "columns": [
+    "predict",
+    "proba_0",
+    "proba_1",
+    "proba_2"
+  ],
+  "expect_error": {
+    "error": "InvalidInput"
+  }
+}

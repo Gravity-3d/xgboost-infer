@@ -1,0 +1,22 @@
+{
+  "case": "iso_inf",
+  "sklearn_version": "1.7.2",
+  "kind": "isolation_forest",
+  "task": null,
+  "num_features": 4,
+  "num_classes": 1,
+  "rows": 10,
+  "num_trees": 8,
+  "tolerance": 1e-06,
+  "checks": [
+    "predict",
+    "score_samples",
+    "decision_function"
+  ],
+  "columns": [
+    "predict",
+    "score",
+    "decision"
+  ],
+  "expect_error": null
+}

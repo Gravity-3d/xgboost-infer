@@ -1,0 +1,26 @@
+{
+  "case": "ada_multi",
+  "sklearn_version": "1.7.2",
+  "kind": "adaboost_classifier",
+  "task": "classification",
+  "num_features": 4,
+  "num_classes": 3,
+  "rows": 48,
+  "num_trees": 8,
+  "tolerance": 1e-06,
+  "checks": [
+    "predict",
+    "decision_function",
+    "predict_proba"
+  ],
+  "columns": [
+    "predict",
+    "decision_0",
+    "decision_1",
+    "decision_2",
+    "proba_0",
+    "proba_1",
+    "proba_2"
+  ],
+  "expect_error": null
+}
