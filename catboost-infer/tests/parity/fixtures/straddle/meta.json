@@ -1,0 +1,11 @@
+{
+  "case": "straddle",
+  "catboost_version": "1.2.10",
+  "objective": "RMSE",
+  "num_features": 3,
+  "num_classes": 1,
+  "rows": 36,
+  "num_trees": 5,
+  "tolerance": 1e-06,
+  "note": "rows on borders exactly / adjacent f32 / sub-f32 f64 wiggles / +-inf"
+}

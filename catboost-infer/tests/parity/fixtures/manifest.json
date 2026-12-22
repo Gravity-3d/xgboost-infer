@@ -1,0 +1,93 @@
+[
+  {
+    "case": "reg",
+    "catboost_version": "1.2.10",
+    "objective": "RMSE",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 32,
+    "num_trees": 10,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "reg_nan",
+    "catboost_version": "1.2.10",
+    "objective": "RMSE",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 38,
+    "num_trees": 8,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "reg_nan_max",
+    "catboost_version": "1.2.10",
+    "objective": "RMSE",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 30,
+    "num_trees": 8,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "binary",
+    "catboost_version": "1.2.10",
+    "objective": "Logloss",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 32,
+    "num_trees": 10,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "binary_nan",
+    "catboost_version": "1.2.10",
+    "objective": "Logloss",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 34,
+    "num_trees": 8,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "multiclass",
+    "catboost_version": "1.2.10",
+    "objective": "MultiClass",
+    "num_features": 3,
+    "num_classes": 3,
+    "rows": 40,
+    "num_trees": 15,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "deep",
+    "catboost_version": "1.2.10",
+    "objective": "RMSE",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 30,
+    "num_trees": 20,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "shallow",
+    "catboost_version": "1.2.10",
+    "objective": "RMSE",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 24,
+    "num_trees": 4,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "straddle",
+    "catboost_version": "1.2.10",
+    "objective": "RMSE",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 36,
+    "num_trees": 5,
+    "tolerance": 1e-06,
+    "note": "rows on borders exactly / adjacent f32 / sub-f32 f64 wiggles / +-inf"
+  }
+]

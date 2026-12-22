@@ -30,4 +30,4 @@ lto = true
 codegen-units = 1
 
 [workspace]
-members = ["lightgbm-infer"]
+members = ["lightgbm-infer", "catboost-infer"]

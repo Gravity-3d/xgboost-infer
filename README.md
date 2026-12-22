@@ -136,11 +136,14 @@ the `gblinear` booster, other objectives. Training is not planned.
 
 ## The infer family
 
-This repository is a small Cargo workspace:
+This repository is a small Cargo workspace covering the big-three GBDT
+libraries with one pure-Rust, inference-only API shape:
 
 * `xgboost-infer` (this crate) - XGBoost `save_model` JSON and UBJSON dumps.
 * [`lightgbm-infer`](lightgbm-infer) - LightGBM text dumps (`.txt`), zero
   runtime dependencies, the same API shape.
+* [`catboost-infer`](catboost-infer) - CatBoost JSON export dumps (oblivious
+  trees), the same API shape.
 
 ## Regenerating parity fixtures
 
