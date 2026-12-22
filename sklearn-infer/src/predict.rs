@@ -290,7 +290,9 @@ impl<'m> Predictor<'m> {
                 let classes = self.model.classes.len();
                 Ok(if classes == 2 { 1 } else { classes })
             }
-            Payload::IsolationForest { .. } => Ok(1),
+            // GradientBoostingRegressor.decision_function returns the raw
+            // identity output (same as predict).
+            Payload::GradientBoostingRegressor { .. } | Payload::IsolationForest { .. } => Ok(1),
             _ => Err(unsupported("decision_function", self.model)),
         }
     }
@@ -525,6 +527,14 @@ impl<'m> Predictor<'m> {
                     ada_multi_decision_into(weights, trees, row, out);
                 }
             }
+            Payload::GradientBoostingRegressor {
+                learning_rate,
+                init_constant,
+                trees,
+                ..
+            } => {
+                out[0] = gbr_predict(*learning_rate, *init_constant, trees, row);
+            }
             Payload::IsolationForest {
                 trees,
                 denominator,
@@ -746,21 +756,28 @@ fn ada_tree_class(tree: &Tree, row: &[f64]) -> usize {
     argmax_first(tree.leaf_values(leaf))
 }
 
-/// Schema 4.8 binary decision, mirroring sklearn op order exactly:
-/// `d = (-(acc0 / norm)) + (acc1 / norm)` where `acc_c` is the sum of weights
-/// of trees predicting class c and `norm = sum(weights)`.
+/// Schema 4.8 binary decision, mirroring sklearn 1.7.2 op order exactly.
+///
+/// sklearn accumulates, per estimator, `+w` in the predicted class column and
+/// `-1 / (K - 1) * w` in every other column; for K = 2 that is `-w`. Then
+/// `pred /= norm; pred[:, 0] *= -1; return pred.sum(axis=1)`, i.e.
+/// `d = (-(acc0 / norm)) + (acc1 / norm)` on the accumulated columns.
 fn ada_binary_decision(weights: &[f64], trees: &[Tree], row: &[f64]) -> f64 {
     let mut acc0 = 0.0;
     let mut acc1 = 0.0;
     for (tree, &weight) in trees.iter().zip(weights) {
         if ada_tree_class(tree, row) == 0 {
             acc0 += weight;
+            acc1 -= weight;
         } else {
             acc1 += weight;
+            acc0 -= weight;
         }
     }
     let norm: f64 = weights.iter().sum();
-    -(acc0 / norm) + (acc1 / norm)
+    let p0 = acc0 / norm;
+    let p1 = acc1 / norm;
+    -p0 + p1
 }
 
 /// Schema 4.8 multiclass decision: per estimator in order add `+w` to the
@@ -772,12 +789,13 @@ fn ada_multi_decision_into(weights: &[f64], trees: &[Tree], row: &[f64], out: &m
     let divisor = (k - 1) as f64;
     for (tree, &weight) in trees.iter().zip(weights) {
         let predicted = ada_tree_class(tree, row);
-        let penalty = weight / divisor;
+        // sklearn: `np.where(pred == classes, w, -1 / (K - 1) * w)`.
+        let penalty = (-1.0 / divisor) * weight;
         for (class_index, slot) in out.iter_mut().enumerate() {
             if class_index == predicted {
                 *slot += weight;
             } else {
-                *slot -= penalty;
+                *slot += penalty;
             }
         }
     }

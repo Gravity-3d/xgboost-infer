@@ -202,8 +202,8 @@ pub(crate) enum GbrLoss {
 impl GbrLoss {
     fn as_str(self) -> &'static str {
         match self {
-            GbrLoss::Squared => "squared",
-            GbrLoss::Absolute => "absolute",
+            GbrLoss::Squared => "squared_error",
+            GbrLoss::Absolute => "absolute_error",
             GbrLoss::Huber => "huber",
             GbrLoss::Quantile => "quantile",
         }
@@ -788,13 +788,17 @@ fn parse_gbr(
         .as_str()
         .ok_or_else(|| invalid_model(format!("`{label}.loss` must be a string")))?;
     let loss = match loss_raw {
-        "squared" => GbrLoss::Squared,
-        "absolute" => GbrLoss::Absolute,
+        "squared_error" => GbrLoss::Squared,
+        "absolute_error" => GbrLoss::Absolute,
         "huber" => GbrLoss::Huber,
         "quantile" => GbrLoss::Quantile,
+        // Legacy aliases accepted defensively; the schema pins the sklearn
+        // 1.7.2 loss names above.
+        "squared" => GbrLoss::Squared,
+        "absolute" => GbrLoss::Absolute,
         other => {
             return Err(invalid_model(format!(
-                "unsupported {label} loss `{other}` (supported: \"squared\", \"absolute\", \"huber\", \"quantile\")"
+                "unsupported {label} loss `{other}` (supported: \"squared_error\", \"absolute_error\", \"huber\", \"quantile\")"
             )))
         }
     };

@@ -1803,7 +1803,7 @@ fn gbr_two_stage_model(loss: &str) -> Value {
 
 #[test]
 fn gradient_boosting_regressor_raw_identity_all_losses() {
-    for loss in ["squared", "absolute", "huber", "quantile"] {
+    for loss in ["squared_error", "absolute_error", "huber", "quantile"] {
         let value = gbr_two_stage_model(loss);
         let model = parse(&value);
         assert_eq!(model.kind(), Kind::GradientBoostingRegressor);
@@ -1850,15 +1850,17 @@ fn gradient_boosting_regressor_identity_no_clipping() {
     let predictor = Predictor::new(&model);
     assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1000.0 + 0.5 * 400.0);
     assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1200.0);
+    // GBR decision_function is the identity output (same as predict).
+    assert_eq!(predictor.decision_function_one(&[0.0]).unwrap(), vec![1200.0]);
 
-    let negative = gbr_model(1, "absolute", 1.0, -50.0, vec![leaf_tree(vec![-25.0])]);
+    let negative = gbr_model(1, "absolute_error", 1.0, -50.0, vec![leaf_tree(vec![-25.0])]);
     let model = parse(&negative);
     let predictor = Predictor::new(&model);
     assert_eq!(predictor.predict_one(&[3.0]).unwrap(), -75.0);
+    assert_eq!(predictor.decision_function_one(&[3.0]).unwrap(), vec![-75.0]);
 
-    // No proba / decision_function / score_samples / labels for GBR.
+    // No proba / score_samples / labels for GBR.
     expect_invalid_input(predictor.predict_proba_one(&[0.0]), "predict_proba");
-    expect_invalid_input(predictor.decision_function_one(&[0.0]), "decision_function");
     expect_invalid_input(predictor.score_samples_one(&[0.0]), "score_samples");
     expect_invalid_input(predictor.predict_one_label(&[0.0]), "classifiers");
 }
@@ -1983,9 +1985,11 @@ fn adaboost_classifier_binary_decision_proba_predict() {
     let predictor = Predictor::new(&model);
     let norm = 1.0 + 2.0 + 0.5;
 
-    // Row [0.0]: split tree goes left (pred 0) -> acc0 = 1.0 + 0.5, acc1 = 2.0.
-    // decision = -(acc0 / norm) + (acc1 / norm), exactly in that op order.
-    let d_left = -(1.5f64 / norm) + (2.0f64 / norm);
+    // Row [0.0]: split tree goes left (pred 0) -> A0 = 1.0 + 0.5, A1 = 2.0.
+    // Schema 4.8: acc0 = A0 - A1, acc1 = A1 - A0; d = -(acc0/norm) + (acc1/norm).
+    let acc0_left = 1.5f64 - 2.0f64;
+    let acc1_left = 2.0f64 - 1.5f64;
+    let d_left = -(acc0_left / norm) + (acc1_left / norm);
     assert_eq!(
         predictor.decision_function_one(&[0.0]).unwrap(),
         vec![d_left]
@@ -1997,8 +2001,10 @@ fn adaboost_classifier_binary_decision_proba_predict() {
     );
     assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1.0);
 
-    // Row [1.0]: split tree goes right (pred 1) -> acc0 = 1.0, acc1 = 2.5.
-    let d_right = -(1.0f64 / norm) + (2.5f64 / norm);
+    // Row [1.0]: split tree goes right (pred 1) -> A0 = 1.0, A1 = 2.0 + 0.5.
+    let acc0_right = 1.0f64 - 2.5f64;
+    let acc1_right = 2.5f64 - 1.0f64;
+    let d_right = -(acc0_right / norm) + (acc1_right / norm);
     assert_eq!(
         predictor.decision_function_one(&[1.0]).unwrap(),
         vec![d_right]
@@ -2025,7 +2031,10 @@ fn adaboost_classifier_binary_decision_proba_predict() {
     ));
     let tilted_predictor = Predictor::new(&tilted);
     let tilted_norm = 2.0 + 1.0 + 0.5;
-    let d_tilted = -(2.5f64 / tilted_norm) + (1.0f64 / tilted_norm);
+    // Row [0.0]: A0 = 2.0 + 0.5, A1 = 1.0 -> acc0 = 1.5, acc1 = -1.5.
+    let acc0_tilted = 2.5f64 - 1.0f64;
+    let acc1_tilted = 1.0f64 - 2.5f64;
+    let d_tilted = -(acc0_tilted / tilted_norm) + (acc1_tilted / tilted_norm);
     assert!(d_tilted < 0.0);
     assert_eq!(
         tilted_predictor.decision_function_one(&[0.0]).unwrap(),
@@ -2104,16 +2113,17 @@ fn adaboost_classifier_multiclass_decision_proba_predict() {
 
 #[test]
 fn adaboost_classifier_batch_and_into_apis() {
-    // weights [1.5, 2.0, 0.5] (norm 4.0): row [0.0] -> d = 0.0 (class 0,
-    // strict >); row [1.0] -> acc0 = 1.5, acc1 = 2.5 -> d = 0.25 (class 1).
+    // weights [1.5, 2.0, 0.5] (norm 4.0): row [0.0] -> A0=2.0, A1=2.0 -> d=0.0
+    // (class 0, strict >); row [1.0] -> A0=1.5, A1=2.5 -> acc0=-1.0, acc1=1.0,
+    // d = -(-1.0/4.0) + (1.0/4.0) = 0.5 (class 1).
     let value = ada_cls_model(1, vec![0, 1], vec![1.5, 2.0, 0.5], ada_binary_split_trees());
     let model = parse(&value);
     let predictor = Predictor::new(&model);
     let rows: [&[f64]; 2] = [&[0.0], &[1.0]];
-    let d0 = -(2.0f64 / 4.0) + (2.0f64 / 4.0);
-    let d1 = -(1.5f64 / 4.0) + (2.5f64 / 4.0);
+    let d0 = -((2.0f64 - 2.0f64) / 4.0) + ((2.0f64 - 2.0f64) / 4.0);
+    let d1 = -((1.5f64 - 2.5f64) / 4.0) + ((2.5f64 - 1.5f64) / 4.0);
     assert_eq!(d0, 0.0);
-    assert_eq!(d1, 0.25);
+    assert_eq!(d1, 0.5);
 
     assert_eq!(predictor.predict_batch(&rows).unwrap(), vec![0.0, 1.0]);
     assert_eq!(
