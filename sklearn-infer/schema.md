@@ -184,7 +184,7 @@ feature == -2 (TREE_UNDEFINED); the exporter normalizes to the same marker.
   columns in meta.json "columns" order, full-precision floats), meta.json.
 - manifest.json at fixtures root: flat JSON array of per-case meta objects
   (catboost manifest shape) with fields: case, sklearn_version ("1.7.2"),
-  kind, task, num_features, num_classes, rows, num_trees, tolerance (1e-06),
+  kind, task (classification|regression for tree/forest/boosting/adaboost kinds; null for isolation_forest), num_features, num_classes, rows, num_trees, tolerance (1e-06),
   checks, columns, expect_error.
 - "checks" (subset): "predict", "predict_proba", "decision_function",
   "score_samples". Column names: "predict", "proba_<k>", "decision_<k>"
