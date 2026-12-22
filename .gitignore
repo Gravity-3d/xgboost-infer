@@ -1,4 +1,5 @@
 /target
+lightgbm-infer/target/
 *.pdf
 .opencoder-swarm/
 *.json.log

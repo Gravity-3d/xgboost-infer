@@ -18,14 +18,21 @@ byte-for-behavior-verified predictions against real XGBoost output.
 
 ## Supported
 
-* XGBoost `save_model` text JSON dumps (`.json`), `gbtree` booster.
+* XGBoost `save_model` text JSON dumps (`.json`) and binary UBJSON dumps
+  (`.ubj`) - `Model::from_ubjson` / `Model::from_file_ubj`.
+* Boosters: `gbtree` (including `rf`-style `num_parallel_tree` dumps) and
+  `dart` (per-tree `weight_drop` weighting).
 * Numerical feature splits with missing-value handling (`default_left`).
+* Categorical splits (`split_type == 1`): in-list codes go right, unseen
+  codes left, NaN follows `default_left`.
+* Name-keyed prediction: `predict_one_named` / `predict_one_multi_named`
+  take `(name, value)` pairs in any order.
 * Objectives:
   * `reg:squarederror` — raw margin,
   * `binary:logistic` — probability `1 / (1 + exp(-margin))`,
   * `multi:softprob` — per-class probabilities.
 * Verified byte-for-behavior against XGBoost **1.7.6**, **2.1.4**, and
-  **3.2.0**: **13 models, 521 rows**, tolerance `1e-6` — see
+  **3.2.0**: **16 models, 633 rows**, tolerance `1e-6` — see
   [`tests/parity`](tests/parity) and the fixture generator below.
 
 Not there yet? See [ROADMAP.md](ROADMAP.md).
@@ -54,6 +61,15 @@ use xgboost_infer::Model;
 let model = Model::from_file("model.json")?; // inside a function returning xgboost_infer::Result<()>
 ```
 
+Binary UBJSON dumps (`.ubj`) load through a dedicated API:
+
+```rust
+use xgboost_infer::Model;
+
+let bytes = std::fs::read("model.ubj")?; // inside a function returning xgboost_infer::Result<()>
+let model = Model::from_ubjson(&bytes)?;
+```
+
 ## Predicting
 
 | Method | Signature | Semantics |
@@ -61,6 +77,8 @@ let model = Model::from_file("model.json")?; // inside a function returning xgbo
 | `predict_one` | `fn predict_one(&self, row: &[f64]) -> Result<f64>` | Single row. `reg:squarederror`: raw margin. `binary:logistic`: probability. `multi:softprob`: **returns `Err`** — use `predict_one_multi`. |
 | `predict_one_multi` | `fn predict_one_multi(&self, row: &[f64]) -> Result<Vec<f64>>` | Single row. `multi:softprob`: `num_classes()` probabilities summing to 1. Also works for the other objectives (same output as `predict_one`, boxed). |
 | `predict_batch` | `fn predict_batch(&self, rows: &[&[f64]]) -> Result<Vec<Vec<f64>>>` | Many rows in one call, same per-row semantics as `predict_one` (so `multi:softprob` rows must go through `predict_one_multi` per row). |
+| `predict_one_named` | `fn predict_one_named(&self, features: &[(&str, f64)]) -> Result<f64>` | Name-keyed single row, pairs in any order. Unknown or duplicate name -> `Err`; a model feature with no provided value behaves as missing (NaN routing). Requires a model trained with feature names. |
+| `predict_one_multi_named` | `fn predict_one_multi_named(&self, features: &[(&str, f64)]) -> Result<Vec<f64>>` | Same, one value per output (`multi:softprob`). |
 
 All rows must have the model's `num_feature` columns; wrong row width or a
 malformed model is reported as `Err(xgboost_infer::Error)` — the crate never
@@ -113,10 +131,16 @@ limits: see [WASM.md](WASM.md).
 
 ## Not supported yet
 
-See [ROADMAP.md](ROADMAP.md): categorical splits, UBJSON/binary model dumps,
-`dart`/`rf` boosters, feature-name-based columns, WASM targets. Training is
-not planned. LightGBM model support is planned as a separate crate
-(fast-follow).
+See [ROADMAP.md](ROADMAP.md): vector-leaf models (`size_leaf_vector > 1`),
+the `gblinear` booster, other objectives. Training is not planned.
+
+## The infer family
+
+This repository is a small Cargo workspace:
+
+* `xgboost-infer` (this crate) - XGBoost `save_model` JSON and UBJSON dumps.
+* [`lightgbm-infer`](lightgbm-infer) - LightGBM text dumps (`.txt`), zero
+  runtime dependencies, the same API shape.
 
 ## Regenerating parity fixtures
 
