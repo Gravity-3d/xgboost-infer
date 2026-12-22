@@ -1851,13 +1851,25 @@ fn gradient_boosting_regressor_identity_no_clipping() {
     assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1000.0 + 0.5 * 400.0);
     assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1200.0);
     // GBR decision_function is the identity output (same as predict).
-    assert_eq!(predictor.decision_function_one(&[0.0]).unwrap(), vec![1200.0]);
+    assert_eq!(
+        predictor.decision_function_one(&[0.0]).unwrap(),
+        vec![1200.0]
+    );
 
-    let negative = gbr_model(1, "absolute_error", 1.0, -50.0, vec![leaf_tree(vec![-25.0])]);
+    let negative = gbr_model(
+        1,
+        "absolute_error",
+        1.0,
+        -50.0,
+        vec![leaf_tree(vec![-25.0])],
+    );
     let model = parse(&negative);
     let predictor = Predictor::new(&model);
     assert_eq!(predictor.predict_one(&[3.0]).unwrap(), -75.0);
-    assert_eq!(predictor.decision_function_one(&[3.0]).unwrap(), vec![-75.0]);
+    assert_eq!(
+        predictor.decision_function_one(&[3.0]).unwrap(),
+        vec![-75.0]
+    );
 
     // No proba / score_samples / labels for GBR.
     expect_invalid_input(predictor.predict_proba_one(&[0.0]), "predict_proba");
