@@ -102,6 +102,22 @@ fn bench_case(c: &mut Criterion, case: &str) {
         })
     });
 
+    // 4. Flat caller-provided output buffer (additive benchmark).
+    let output_len = if model.objective() == "multi:softprob" {
+        model.num_classes()
+    } else {
+        1
+    };
+    let mut flat_out = vec![0.0; rows.len() * output_len];
+    group.throughput(Throughput::Elements(rows.len() as u64));
+    group.bench_function(format!("{case}/batch_predict_into"), |b| {
+        b.iter(|| {
+            let written = predictor
+                .predict_batch_into(black_box(&row_refs), black_box(flat_out.as_mut_slice()))
+                .expect("flat batch predict");
+            black_box(written)
+        })
+    });
     group.finish();
 }
 
