@@ -81,6 +81,46 @@ fn leaf_tree(value: f64) -> Value {
     })
 }
 
+/// Convert a `gbtree` model value into the equivalent `dart` JSON shape
+/// (`gradient_booster = {name: dart, gbtree: {name, model}, weight_drop?}`).
+fn to_dart(mut value: Value, weight_drop: Option<Value>) -> Value {
+    let gb = value["learner"]["gradient_booster"].clone();
+    let model = gb["model"].clone();
+    let mut dart = json!({
+        "name": "dart",
+        "gbtree": {"name": "gbtree", "model": model},
+    });
+    if let Some(w) = weight_drop {
+        dart["weight_drop"] = w;
+    }
+    value["learner"]["gradient_booster"] = dart;
+    value
+}
+
+/// Node 0 splits categorically on feature 0: codes {0, 2} go right (leaf
+/// 2.0), every other code goes left (leaf -1.0); missing goes right
+/// (`default_left = 0`).
+fn categorical_tree() -> Value {
+    json!({
+        "left_children": [1, -1, -1],
+        "right_children": [2, -1, -1],
+        "default_left": [0, 0, 0],
+        "split_indices": [0, 0, 0],
+        "split_conditions": [0.5, -1.0, 2.0],
+        "split_type": [1, 0, 0],
+        "categories_nodes": [0],
+        "categories_segments": [0],
+        "categories_sizes": [2],
+        "categories": [0, 2],
+        "tree_param": {
+            "num_deleted": "0",
+            "num_feature": "2",
+            "num_nodes": "3",
+            "size_leaf_vector": "0",
+        },
+    })
+}
+
 fn parse_value(value: &Value) -> Model {
     Model::from_json(&value.to_string()).expect("model should parse")
 }
@@ -636,26 +676,372 @@ fn from_file_reports_io_errors() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rejects_non_gbtree_booster() {
-    for booster in ["dart", "gblinear"] {
+fn rejects_non_gbtree_or_dart_booster() {
+    for booster in ["gblinear", "boost", "gbtree2"] {
         let mut value = base_model("reg:squarederror", 1, 0, "[0.0]", vec![], None);
         value["learner"]["gradient_booster"]["name"] = json!(booster);
-        expect_invalid_model(&value, "only gbtree is supported in v0.1");
+        expect_invalid_model(&value, "only gbtree and dart are supported");
     }
+    // A dart booster must carry its `gbtree` payload; a bare gbtree `model`
+    // field is not enough.
+    let mut value = base_model("reg:squarederror", 1, 0, "[0.0]", vec![], None);
+    value["learner"]["gradient_booster"]["name"] = json!("dart");
+    expect_invalid_model(&value, "gradient_booster.gbtree");
 }
 
 #[test]
-fn rejects_categorical_splits() {
-    let mut tree = one_split_tree();
-    tree["split_type"] = json!([1, 0, 0]);
-    let value = base_model("reg:squarederror", 2, 0, "[0.0]", vec![tree], None);
-    expect_invalid_model(&value, "categorical splits are not supported in v0.1");
+fn dart_booster_applies_weight_drop() {
+    // Two identical split trees (left -1.0 / right 2.0) weighted 0.5 and 2.0.
+    // Row [0.25, 0.0] goes left in both: 0.5*(-1) + 2.0*(-1) = -2.5.
+    // Row [0.75, 0.0] goes right in both: 0.5*2 + 2.0*2 = 5.0.
+    let dart = to_dart(
+        base_model(
+            "reg:squarederror",
+            2,
+            0,
+            "[0.0]",
+            vec![one_split_tree(), one_split_tree()],
+            Some(json!([0, 0])),
+        ),
+        Some(json!([0.5, 2.0])),
+    );
+    let model = parse_value(&dart);
+    let predictor = Predictor::new(&model);
+    assert_close(predictor.predict_one(&[0.25, 0.0]).unwrap(), -2.5);
+    assert_close(predictor.predict_one(&[0.75, 0.0]).unwrap(), 5.0);
 
-    // Categorical flag on a leaf still rejects ("any split_type != 0 anywhere").
+    // Plain gbtree with the same trees stays an unweighted sum.
+    let plain = parse_value(&base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![one_split_tree(), one_split_tree()],
+        Some(json!([0, 0])),
+    ));
+    assert_close(
+        Predictor::new(&plain).predict_one(&[0.25, 0.0]).unwrap(),
+        -2.0,
+    );
+    assert_close(
+        Predictor::new(&plain).predict_one(&[0.75, 0.0]).unwrap(),
+        4.0,
+    );
+
+    // binary:logistic applies the weighted margin before the sigmoid.
+    let dart_binary = to_dart(
+        base_model(
+            "binary:logistic",
+            2,
+            0,
+            "[0.5]",
+            vec![one_split_tree(), one_split_tree()],
+            Some(json!([0, 0])),
+        ),
+        Some(json!([0.5, 2.0])),
+    );
+    let model = parse_value(&dart_binary);
+    let got = Predictor::new(&model).predict_one(&[0.25, 0.0]).unwrap();
+    assert_close(got, 1.0 / (1.0 + (-(-2.5_f64)).exp()));
+
+    // multi:softprob scales each tree's contribution to its class margin.
+    // Classes: tree0 -> class 0 (left -1 * 0.5 = -0.5), tree1 -> class 1
+    // (left -1 * 2.0 = -2.0). Base [0.0, 0.0] -> softmax([-0.5, -2.0]).
+    let dart_softprob = to_dart(
+        base_model(
+            "multi:softprob",
+            2,
+            2,
+            "[0.0,0.0]",
+            vec![one_split_tree(), one_split_tree()],
+            Some(json!([0, 1])),
+        ),
+        Some(json!([0.5, 2.0])),
+    );
+    let model = parse_value(&dart_softprob);
+    let out = Predictor::new(&model)
+        .predict_one_multi(&[0.25, 0.0])
+        .unwrap();
+    assert_slice_close(&out, &softmax_ref(&[-0.5, -2.0]));
+}
+
+#[test]
+fn dart_weight_drop_absent_or_null_means_unit_weights() {
+    let two_trees = || vec![one_split_tree(), one_split_tree()];
+    for weight_drop in [None, Some(Value::Null)] {
+        let dart = to_dart(
+            base_model(
+                "reg:squarederror",
+                2,
+                0,
+                "[0.0]",
+                two_trees(),
+                Some(json!([0, 0])),
+            ),
+            weight_drop,
+        );
+        let model = parse_value(&dart);
+        let predictor = Predictor::new(&model);
+        assert_close(predictor.predict_one(&[0.25, 0.0]).unwrap(), -2.0);
+        assert_close(predictor.predict_one(&[0.75, 0.0]).unwrap(), 4.0);
+    }
+
+    // Explicit all-ones weights behave identically.
+    let dart = to_dart(
+        base_model(
+            "reg:squarederror",
+            2,
+            0,
+            "[0.0]",
+            two_trees(),
+            Some(json!([0, 0])),
+        ),
+        Some(json!([1.0, 1.0])),
+    );
+    let model = parse_value(&dart);
+    assert_close(
+        Predictor::new(&model).predict_one(&[0.25, 0.0]).unwrap(),
+        -2.0,
+    );
+}
+
+#[test]
+fn dart_weight_drop_length_mismatch_is_invalid_model() {
+    for bad_weights in [json!([]), json!([1.0]), json!([1.0, 1.0, 1.0])] {
+        let dart = to_dart(
+            base_model(
+                "reg:squarederror",
+                2,
+                0,
+                "[0.0]",
+                vec![one_split_tree(), one_split_tree()],
+                Some(json!([0, 0])),
+            ),
+            Some(bad_weights),
+        );
+        expect_invalid_model(&dart, "weight_drop");
+    }
+    let dart = to_dart(
+        base_model(
+            "reg:squarederror",
+            2,
+            0,
+            "[0.0]",
+            vec![one_split_tree(), one_split_tree()],
+            Some(json!([0, 0])),
+        ),
+        Some(json!(["a", "b"])),
+    );
+    expect_invalid_model(&dart, "weight_drop");
+}
+
+#[test]
+fn categorical_splits_parse_and_route() {
+    let model = parse_value(&base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![categorical_tree()],
+        Some(json!([0])),
+    ));
+    let predictor = Predictor::new(&model);
+
+    // In-list codes go RIGHT (leaf 2.0): exact 0 / 2, truncation toward zero
+    // (0.9 -> 0, -0.9 -> 0, 2.9 -> 2).
+    for v in [0.0, 2.0, 0.9, -0.9, 2.9] {
+        assert_close(predictor.predict_one(&[v, 0.0]).unwrap(), 2.0);
+    }
+    // Unseen codes go LEFT (leaf -1.0), including out-of-range and saturated
+    // values (-1, 3, 4, 1.9 -> 1, -1.0 -> -1, +/-inf -> saturated i64).
+    for v in [1.0, 3.0, 4.0, 1.9, -1.0, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_close(predictor.predict_one(&[v, 0.0]).unwrap(), -1.0);
+    }
+    // NaN follows default_left = 0 -> RIGHT.
+    assert_close(predictor.predict_one(&[f64::NAN, 0.0]).unwrap(), 2.0);
+
+    // With default_left = 1, NaN goes LEFT while in-list/unseen routing is
+    // unchanged.
+    let mut tree = categorical_tree();
+    tree["default_left"] = json!([1, 0, 0]);
+    let model = parse_value(&base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![tree],
+        Some(json!([0])),
+    ));
+    let predictor = Predictor::new(&model);
+    assert_close(predictor.predict_one(&[f64::NAN, 0.0]).unwrap(), -1.0);
+    assert_close(predictor.predict_one(&[2.0, 0.0]).unwrap(), 2.0);
+    assert_close(predictor.predict_one(&[1.0, 0.0]).unwrap(), -1.0);
+}
+
+#[test]
+fn categorical_split_metadata_is_validated() {
+    // split_type values other than 0 and 1 are rejected.
+    for bad in [2, -1, 7] {
+        let mut tree = categorical_tree();
+        tree["split_type"] = json!([bad, 0, 0]);
+        let value = base_model(
+            "reg:squarederror",
+            2,
+            0,
+            "[0.0]",
+            vec![tree],
+            Some(json!([0])),
+        );
+        expect_invalid_model(&value, "split_type");
+    }
+
+    // The four category arrays must be present-or-absent together.
+    for field in [
+        "categories_nodes",
+        "categories_segments",
+        "categories_sizes",
+        "categories",
+    ] {
+        let mut tree = categorical_tree();
+        tree.as_object_mut().unwrap().remove(field);
+        let value = base_model(
+            "reg:squarederror",
+            2,
+            0,
+            "[0.0]",
+            vec![tree],
+            Some(json!([0])),
+        );
+        expect_invalid_model(&value, "categorical");
+    }
+
+    // A purely numerical tree may omit them (and a categorical node may not).
+    let value = base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![one_split_tree()],
+        Some(json!([0])),
+    );
+    assert!(Model::from_json(&value.to_string()).is_ok());
+
+    // Array lengths must agree.
+    let mut tree = categorical_tree();
+    tree["categories_sizes"] = json!([2, 3]);
+    let value = base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![tree],
+        Some(json!([0])),
+    );
+    expect_invalid_model(&value, "categories_sizes");
+
+    // segment + size must stay within categories.len() and be non-negative.
+    for (field, bad) in [
+        ("categories_segments", json!([1])),
+        ("categories_segments", json!([-1])),
+        ("categories_sizes", json!([3])),
+        ("categories_sizes", json!([-1])),
+    ] {
+        let mut tree = categorical_tree();
+        tree[field] = bad;
+        let value = base_model(
+            "reg:squarederror",
+            2,
+            0,
+            "[0.0]",
+            vec![tree],
+            Some(json!([0])),
+        );
+        expect_invalid_model(&value, "out of bounds");
+    }
+
+    // Every category code must be >= 0.
+    let mut tree = categorical_tree();
+    tree["categories"] = json!([0, -2]);
+    let value = base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![tree],
+        Some(json!([0])),
+    );
+    expect_invalid_model(&value, "negative");
+
+    // A categories_nodes entry may not point at a numerical node.
+    let mut tree = categorical_tree();
+    tree["categories_nodes"] = json!([1]);
+    let value = base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![tree],
+        Some(json!([0])),
+    );
+    expect_invalid_model(&value, "numerical");
+
+    // Out-of-range node ids are rejected.
+    let mut tree = categorical_tree();
+    tree["categories_nodes"] = json!([9]);
+    let value = base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![tree],
+        Some(json!([0])),
+    );
+    expect_invalid_model(&value, "out of range");
+
+    // Every categorical split node must have a matching categories_nodes
+    // entry (empty metadata arrays are well-formed but incomplete).
+    let mut tree = categorical_tree();
+    tree["categories_nodes"] = json!([]);
+    tree["categories_segments"] = json!([]);
+    tree["categories_sizes"] = json!([]);
+    tree["categories"] = json!([]);
+    let value = base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![tree],
+        Some(json!([0])),
+    );
+    expect_invalid_model(&value, "no entry in categories_nodes");
+
+    // Duplicate categories_nodes entries are ambiguous and rejected.
+    let mut tree = categorical_tree();
+    tree["categories_nodes"] = json!([0, 0]);
+    tree["categories_segments"] = json!([0, 0]);
+    tree["categories_sizes"] = json!([2, 2]);
+    let value = base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![tree],
+        Some(json!([0])),
+    );
+    expect_invalid_model(&value, "more than once");
+
+    // split_type == 1 on a leaf without metadata still rejects.
     let mut tree = one_split_tree();
     tree["split_type"] = json!([0, 0, 1]);
-    let value = base_model("reg:squarederror", 2, 0, "[0.0]", vec![tree], None);
-    expect_invalid_model(&value, "categorical splits are not supported in v0.1");
+    let value = base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.0]",
+        vec![tree],
+        Some(json!([0])),
+    );
+    expect_invalid_model(&value, "categorical");
 }
 
 #[test]
