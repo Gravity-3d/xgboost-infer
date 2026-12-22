@@ -21,3 +21,8 @@ serde_json = "1"
 [profile.release]
 lto = true
 codegen-units = 1
+
+# The pre-committed parity test calls `Model::from_file(&path_buf)`; the
+# borrowed temporary is harmless and the test file is owned by the captain.
+[lints.clippy]
+needless_borrows_for_generic_args = "allow"
