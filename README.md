@@ -101,6 +101,16 @@ with `gcc` against the staticlib and run in CI on every push.
 * **Accumulation**: leaf contributions are accumulated in `f64`, so outputs
   match `libxgboost`'s own `f32` outputs within one float32 ULP.
 
+## WebAssembly
+
+The crate compiles for `wasm32-unknown-unknown` (verified: `cargo build
+--target wasm32-unknown-unknown` exits 0). `Model::from_json` and the
+`Predictor` APIs are pure computation; there is no filesystem on that
+target, so load the model JSON on the JS side and pass it to `from_json`
+(`Model::from_file` is unusable there). No wasm-bindgen/JS glue is
+provided - consumers add their own bindings. Verified commands and their
+limits: see [WASM.md](WASM.md).
+
 ## Not supported yet
 
 See [ROADMAP.md](ROADMAP.md): categorical splits, UBJSON/binary model dumps,

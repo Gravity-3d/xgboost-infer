@@ -41,6 +41,7 @@ pub struct Model {
     /// Per-tree dart drop weights (`weight_drop`). `None` for `gbtree`
     /// boosters and for dart dumps without weights (implicitly all `1.0`).
     pub(crate) tree_weights: Option<Vec<f64>>,
+    pub(crate) feature_names: Vec<String>,
     pub(crate) trees: Vec<Tree>,
 }
 
@@ -88,6 +89,29 @@ impl Model {
             other => {
                 return Err(Error::InvalidModel(format!(
                     "unsupported objective `{other}` (supported: reg:squarederror, binary:logistic, multi:softprob)"
+                )));
+            }
+        };
+
+        // learner.feature_names: optional; absent/null/empty means the model
+        // was saved without feature names (named prediction then errors).
+        let feature_names = match learner.as_object().and_then(|o| o.get("feature_names")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut names = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let s = item.as_str().ok_or_else(|| {
+                        Error::InvalidModel(format!(
+                            "`learner.feature_names[{i}]` must be a string, got {item}"
+                        ))
+                    })?;
+                    names.push(s.to_string());
+                }
+                names
+            }
+            Some(other) => {
+                return Err(Error::InvalidModel(format!(
+                    "field `learner.feature_names` must be an array, got {other}"
                 )));
             }
         };
@@ -214,6 +238,7 @@ impl Model {
             objective_kind,
             base_margins,
             tree_weights,
+            feature_names,
             trees,
         })
     }

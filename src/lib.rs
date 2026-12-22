@@ -25,6 +25,10 @@
 //! feature code present in the node's category set right and an unseen code
 //! left; NaN follows `default_left`.
 //!
+//! Models saved with feature names (`learner.feature_names`, see
+//! [`Model::feature_names`]) also support name-keyed prediction via
+//! [`Predictor::predict_one_named`] and [`Predictor::predict_one_multi_named`].
+//!
 //! # Float fidelity
 //!
 //! XGBoost internally stores features, split thresholds, and leaf values as
@@ -71,6 +75,7 @@ pub mod error;
 /// C ABI for loading models and running inference from foreign code.
 pub mod ffi;
 pub mod model;
+mod named;
 pub mod predict;
 mod tree;
 
