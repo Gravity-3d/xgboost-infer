@@ -3,7 +3,7 @@ name = "xgboost-infer"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.74"
-description = "Pure-Rust XGBoost inference: load XGBoost JSON model dumps and predict with identical results — no libxgboost C++ dependency."
+description = "Pure-Rust XGBoost inference: load XGBoost JSON model dumps and predict with identical results ??? no libxgboost C++ dependency."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Gravity-3d/xgboost-infer"
 homepage = "https://github.com/Gravity-3d/xgboost-infer"
@@ -21,8 +21,3 @@ serde_json = "1"
 [profile.release]
 lto = true
 codegen-units = 1
-
-# The pre-committed parity test calls `Model::from_file(&path_buf)`; the
-# borrowed temporary is harmless and the test file is owned by the captain.
-[lints.clippy]
-needless_borrows_for_generic_args = "allow"

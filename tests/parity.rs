@@ -20,11 +20,17 @@ fn fixture_dir() -> PathBuf {
 }
 
 fn read_csv(path: &Path) -> Vec<Vec<f64>> {
-    let text = fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     text.lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| l.split(',').map(|v| v.parse::<f64>().unwrap_or_else(|e| panic!("parse {v:?}: {e}"))).collect())
+        .map(|l| {
+            l.split(',')
+                .map(|v| {
+                    v.parse::<f64>()
+                        .unwrap_or_else(|e| panic!("parse {v:?}: {e}"))
+                })
+                .collect()
+        })
         .collect()
 }
 
@@ -48,7 +54,7 @@ fn parity_vs_python_xgboost() {
         let tol = case["tolerance"].as_f64().unwrap_or(1e-6);
         let case_dir = dir.join(name);
 
-        let model = Model::from_file(&case_dir.join("model.json"))
+        let model = Model::from_file(case_dir.join("model.json"))
             .unwrap_or_else(|e| panic!("case {name}: load model: {e}"));
         assert_eq!(
             model.num_features(),
@@ -60,7 +66,11 @@ fn parity_vs_python_xgboost() {
             case["num_classes"].as_u64().unwrap() as usize,
             "case {name}: num_classes mismatch"
         );
-        assert_eq!(model.objective(), objective, "case {name}: objective mismatch");
+        assert_eq!(
+            model.objective(),
+            objective,
+            "case {name}: objective mismatch"
+        );
 
         let x = read_csv(&case_dir.join("X.csv"));
         let expected = read_csv(&case_dir.join("expected.csv"));
@@ -69,7 +79,11 @@ fn parity_vs_python_xgboost() {
 
         let predictor = Predictor::new(&model);
         for (i, (row, exp)) in x.iter().zip(expected.iter()).enumerate() {
-            assert_eq!(row.len(), model.num_features(), "case {name} row {i}: width");
+            assert_eq!(
+                row.len(),
+                model.num_features(),
+                "case {name} row {i}: width"
+            );
             match objective {
                 "multi:softprob" => {
                     let out = predictor
@@ -100,8 +114,14 @@ fn parity_vs_python_xgboost() {
     }
 
     // All 7 fixture cases must be present and exercised.
-    assert!(checked_cases >= 7, "expected >= 7 fixture cases, ran {checked_cases}");
-    assert!(checked_rows > 200, "expected > 200 fixture rows, ran {checked_rows}");
+    assert!(
+        checked_cases >= 7,
+        "expected >= 7 fixture cases, ran {checked_cases}"
+    );
+    assert!(
+        checked_rows > 200,
+        "expected > 200 fixture rows, ran {checked_rows}"
+    );
 }
 
 #[test]
