@@ -1,6 +1,6 @@
 [package]
 name = "xgboost-infer"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.74"
 description = "Pure-Rust XGBoost inference: load XGBoost JSON/UBJSON model dumps and predict with identical results ??? no libxgboost C++ dependency."
@@ -10,6 +10,9 @@ homepage = "https://github.com/Gravity-3d/xgboost-infer"
 documentation = "https://docs.rs/xgboost-infer"
 keywords = ["xgboost", "inference", "gradient-boosting", "machine-learning", "gbdt"]
 categories = ["algorithms", "science"]
+# Keep measurement scratch (python baseline script, standalone FFI bench crate)
+# out of the published package file set; no other file-set change.
+exclude = ["bench-ffi", "scripts"]
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
@@ -17,6 +20,10 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rayon = { version = "1", optional = true }
+
+[features]
+parallel = ["dep:rayon"]
 
 [dev-dependencies]
 criterion = "0.5"
@@ -31,3 +38,6 @@ codegen-units = 1
 
 [workspace]
 members = ["lightgbm-infer", "catboost-infer"]
+# bench-ffi is a standalone FFI-measurement crate (own lockfile); excluded so
+# workspace-wide cargo commands ignore it.
+exclude = ["bench-ffi"]

@@ -25,8 +25,22 @@ the 0.1 inference cores. This is a direction sketch, not a commitment.
   `MultiClass`; one-hot/CTR categorical splits and non-symmetric grow
   policies cleanly rejected for now) - completing the GBDT trio.
 
+## Shipped (wave 6 - performance)
+
+* **Packed-node evaluation + zero-alloc APIs** - `predict_one_into` /
+  `predict_batch_into` on all three crates; batch speedups of 15-41% on the
+  committed fixtures with bit-identical outputs.
+* **Optional `parallel` feature** - rayon batch parallelism behind a
+  default-off feature flag on all three crates (zero new dependencies by
+  default; worthwhile only for large batches, see BENCHMARKS.md).
+* **External-baseline benchmarks** - BENCHMARKS.md now compares against
+  the libxgboost / lib_lightgbm C APIs and the official Python APIs on the
+  same fixtures, plus batch-scaling tables (1-10000 rows).
 ## Ideas
 
+* **sklearn-infer** - the same pure-Rust inference treatment for
+  scikit-learn GBDT models, as a fourth sibling crate; planned as the
+  next wave (needs a pinnable dump contract).
 * **More boosters/objectives** - `gblinear`, ranking objectives, regression
   variants, on either crate, as fixtures and contracts get pinned.
 * **Vector-leaf models** - `size_leaf_vector > 1` (currently rejected with a

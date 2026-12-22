@@ -572,3 +572,242 @@ fn wrong_row_width_is_invalid_input_on_every_path() {
         Err(Error::InvalidInput(message)) if message.contains("feature")
     ));
 }
+
+fn multiclass_into_model() -> Model {
+    parse_model(&build_model(
+        "MultiClass",
+        vec![
+            float_feature(0, &[0.5, -0.25], "AsTrue"),
+            float_feature(1, &[0.0], "AsIs"),
+        ],
+        vec![
+            tree(
+                vec![float_split(0, 0.5), float_split(1, 0.0)],
+                vec![
+                    0.0, 0.5, -0.5, 0.25, 1.0, 0.75, -1.0, 0.1, 2.0, 0.3, -0.2, 0.9,
+                ],
+            ),
+            tree(
+                vec![float_split(0, -0.25)],
+                vec![1.0, -1.0, 2.0, 0.5, 0.0, -0.75],
+            ),
+        ],
+        1.25,
+        vec![0.1, -0.2, 0.3],
+        Some(vec![0, 1, 2]),
+    ))
+}
+
+fn deep_into_model() -> Model {
+    let features = vec![
+        float_feature(0, &[0.5], "AsIs"),
+        float_feature(1, &[-1.0], "AsFalse"),
+        float_feature(2, &[2.0], "AsTrue"),
+    ];
+    let mut splits = Vec::new();
+    for level in 0..6 {
+        let feature = level % 3;
+        let border = match feature {
+            0 => 0.5,
+            1 => -1.0,
+            _ => 2.0,
+        };
+        splits.push(float_split(feature, border));
+    }
+    let leaves: Vec<f64> = (0..64).map(|i| (i as f64) * 0.125 - 3.0).collect();
+    parse_model(&build_model(
+        "RMSE",
+        features,
+        vec![tree(splits, leaves)],
+        0.75,
+        vec![0.5],
+        None,
+    ))
+}
+
+#[test]
+fn predict_one_into_and_batch_into_match_vec_apis_bitwise() {
+    let model = multiclass_into_model();
+    let predictor = Predictor::new(&model);
+    let rows: [&[f64]; 5] = [
+        &[0.0, 1.0],
+        &[1.0, -1.0],
+        &[f64::NAN, 0.0],
+        &[0.25, f64::INFINITY],
+        &[-0.5, -2.0],
+    ];
+    for row in rows {
+        let expected = predictor.predict_one_multi(row).unwrap();
+        assert_eq!(expected.len(), 3);
+        let mut out = [f64::NAN; 5];
+        let written = predictor.predict_one_into(row, &mut out).unwrap();
+        assert_eq!(written, 3);
+        for (got, want) in out[..3].iter().zip(expected.iter()) {
+            assert_eq!(got.to_bits(), want.to_bits(), "row {row:?}");
+        }
+        assert!(out[3].is_nan() && out[4].is_nan());
+    }
+    let expected_batch = predictor.predict_batch(&rows).unwrap();
+    let mut flat = vec![f64::NAN; rows.len() * 3];
+    let written = predictor.predict_batch_into(&rows, &mut flat).unwrap();
+    assert_eq!(written, rows.len() * 3);
+    for (got_row, want_row) in flat.chunks_exact(3).zip(expected_batch.iter()) {
+        for (got, want) in got_row.iter().zip(want_row.iter()) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+
+    let deep = deep_into_model();
+    let dp = Predictor::new(&deep);
+    let deep_rows: [&[f64]; 4] = [
+        &[0.0, 0.0, 0.0],
+        &[1.0, 2.0, 3.0],
+        &[f64::NAN, -1.0, 2.0],
+        &[0.5, f64::NEG_INFINITY, f64::INFINITY],
+    ];
+    let want_deep = dp.predict_batch(&deep_rows).unwrap();
+    let mut deep_flat = vec![0.0; deep_rows.len()];
+    assert_eq!(
+        dp.predict_batch_into(&deep_rows, &mut deep_flat).unwrap(),
+        deep_rows.len()
+    );
+    for (i, (got, want)) in deep_flat.iter().zip(want_deep.iter()).enumerate() {
+        assert_eq!(got.to_bits(), want[0].to_bits(), "deep row {i}");
+    }
+    let want_single = dp.predict_one(&[1.0, 2.0, 3.0]).unwrap();
+    let mut one = [0.0f64; 1];
+    assert_eq!(dp.predict_one_into(&[1.0, 2.0, 3.0], &mut one).unwrap(), 1);
+    assert_eq!(one[0].to_bits(), want_single.to_bits());
+}
+
+#[test]
+fn into_apis_report_invalid_input_without_panicking() {
+    let model = multiclass_into_model();
+    let predictor = Predictor::new(&model);
+    let mut out = [0.0f64; 3];
+    match predictor.predict_one_into(&[], &mut out) {
+        Err(Error::InvalidInput(msg)) => assert!(msg.contains("feature"), "{msg}"),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    match predictor.predict_one_into(&[0.0, 0.0, 0.0], &mut out) {
+        Err(Error::InvalidInput(msg)) => assert!(msg.contains("feature"), "{msg}"),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    let mut small = [0.0f64; 2];
+    match predictor.predict_one_into(&[0.0, 0.0], &mut small) {
+        Err(Error::InvalidInput(msg)) => assert!(msg.contains("output"), "{msg}"),
+        other => panic!("expected InvalidInput for small out, got {other:?}"),
+    }
+    let rows: [&[f64]; 2] = [&[0.0, 1.0], &[1.0, 0.0]];
+    let mut one_short = [0.0f64; 5];
+    assert!(matches!(
+        predictor.predict_batch_into(&rows, &mut one_short),
+        Err(Error::InvalidInput(msg)) if msg.contains("output")
+    ));
+    let bad_last: [&[f64]; 3] = [&[0.0, 1.0], &[1.0, 0.0], &[0.0]];
+    let mut empty: [f64; 0] = [];
+    match predictor.predict_batch_into(&bad_last, &mut empty) {
+        Err(Error::InvalidInput(msg)) => assert!(msg.contains("feature"), "{msg}"),
+        other => panic!("expected InvalidInput for bad row, got {other:?}"),
+    }
+    let bad_first: [&[f64]; 2] = [&[0.0], &[1.0, 0.0]];
+    let mut big = [0.0f64; 12];
+    assert!(matches!(
+        predictor.predict_batch_into(&bad_first, &mut big),
+        Err(Error::InvalidInput(msg)) if msg.contains("feature")
+    ));
+    let empty_rows: [&[f64]; 0] = [];
+    let mut none = [0.0f64; 0];
+    assert_eq!(
+        predictor
+            .predict_batch_into(&empty_rows, &mut none)
+            .unwrap(),
+        0
+    );
+
+    let scalar = scalar_model(
+        vec![float_feature(0, &[0.5], "AsIs")],
+        vec![float_split(0, 0.5)],
+        vec![-1.0, 2.0],
+        1.0,
+        0.0,
+    );
+    let sp = Predictor::new(&scalar);
+    let mut one = [0.0f64; 1];
+    assert_eq!(sp.predict_one_into(&[0.0], &mut one).unwrap(), 1);
+    assert_eq!(one[0].to_bits(), (-1.0f64).to_bits());
+    let mut no_out: [f64; 0] = [];
+    assert!(matches!(
+        sp.predict_one_into(&[0.0], &mut no_out),
+        Err(Error::InvalidInput(msg)) if msg.contains("output")
+    ));
+}
+
+#[test]
+fn batch_into_matches_sequential_row_loop_bitwise() {
+    let model = multiclass_into_model();
+    let predictor = Predictor::new(&model);
+    let data: Vec<[f64; 2]> = (0..90)
+        .map(|i| {
+            let a = if i % 17 == 0 {
+                f64::NAN
+            } else {
+                (i as f64 - 31.0) / 6.0
+            };
+            let b = if i % 19 == 0 {
+                f64::INFINITY
+            } else {
+                (i as f64 - 20.0) / 9.0
+            };
+            [a, b]
+        })
+        .collect();
+    let rows: Vec<&[f64]> = data.iter().map(|row| &row[..]).collect();
+    let mut flat = vec![f64::NAN; rows.len() * 3];
+    let written = predictor.predict_batch_into(&rows, &mut flat).unwrap();
+    assert_eq!(written, rows.len() * 3);
+    for (index, row) in rows.iter().enumerate() {
+        let want = predictor.predict_one_multi(row).unwrap();
+        let got = &flat[index * 3..index * 3 + 3];
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert_eq!(g.to_bits(), w.to_bits(), "row {index}");
+        }
+    }
+
+    let deep = deep_into_model();
+    let dp = Predictor::new(&deep);
+    let deep_data: Vec<[f64; 3]> = (0..80)
+        .map(|i| {
+            let a = if i % 13 == 0 {
+                f64::NAN
+            } else {
+                (i as f64 - 40.0) / 5.0
+            };
+            let b = if i % 7 == 0 {
+                f64::NEG_INFINITY
+            } else {
+                (i as f64) / 4.0 - 8.0
+            };
+            let c = if i % 11 == 0 {
+                2.0
+            } else {
+                (i as f64 - 25.0) / 3.0
+            };
+            [a, b, c]
+        })
+        .collect();
+    let deep_rows: Vec<&[f64]> = deep_data.iter().map(|row| &row[..]).collect();
+    let mut deep_flat = vec![0.0; deep_rows.len()];
+    assert_eq!(
+        dp.predict_batch_into(&deep_rows, &mut deep_flat).unwrap(),
+        deep_rows.len()
+    );
+    for (index, row) in deep_rows.iter().enumerate() {
+        let want = dp.predict_one(row).unwrap();
+        assert_eq!(
+            deep_flat[index].to_bits(),
+            want.to_bits(),
+            "deep row {index}"
+        );
+    }
+}

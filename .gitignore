@@ -4,3 +4,4 @@ lightgbm-infer/target/
 .opencoder-swarm/
 *.json.log
 __pycache__/
+bench-ffi/target/

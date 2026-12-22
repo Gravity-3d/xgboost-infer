@@ -1,6 +1,6 @@
 [package]
 name = "catboost-infer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.74"
 description = "Pure-Rust CatBoost inference: load CatBoost JSON model dumps (oblivious trees) and predict with identical results - no libcatboost C++ dependency."
@@ -16,3 +16,15 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Optional parallel batch prediction (OFF by default).
+rayon = { version = "1", optional = true }
+
+[features]
+parallel = ["dep:rayon"]
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "predict"
+harness = false

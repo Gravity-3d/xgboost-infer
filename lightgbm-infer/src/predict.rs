@@ -1,6 +1,6 @@
 //! Prediction engine for parsed LightGBM trees.
 
-use crate::model::{leaf_index, split_index, ObjectiveKind, Tree};
+use crate::model::{leaf_index, split_index, ObjectiveKind, PackedNode, Tree};
 use crate::{Error, Model, Result};
 
 /// Evaluates a [`Model`] against feature rows.
@@ -34,10 +34,9 @@ impl<'m> Predictor<'m> {
                     .to_string(),
             ));
         }
-        self.predict_one_multi(row)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::InvalidInput("model produced no output".to_string()))
+        let mut out = [0.0f64; 1];
+        self.predict_one_into(row, &mut out)?;
+        Ok(out[0])
     }
 
     /// Predict a single row, returning one value per output:
@@ -49,35 +48,60 @@ impl<'m> Predictor<'m> {
     /// Returns [`Error::InvalidInput`] when `row.len()` does not match the
     /// model's feature count.
     pub fn predict_one_multi(&self, row: &[f64]) -> Result<Vec<f64>> {
-        if row.len() != self.model.num_features {
+        let mut out = vec![0.0; self.model.num_classes];
+        self.predict_one_into(row, &mut out)?;
+        Ok(out)
+    }
+
+    /// Predict a single row into caller-provided `out`, returning the number
+    /// of values written.
+    ///
+    /// Writes `num_classes()` values (`1` for regression and binary models,
+    /// `num_classes()` softmax probabilities for multiclass models) without
+    /// allocating. Only the first `num_classes()` slots of `out` are touched.
+    ///
+    /// Returns [`Error::InvalidInput`] when `row.len()` does not match the
+    /// model's feature count or when `out` is smaller than the number of
+    /// outputs.
+    pub fn predict_one_into(&self, row: &[f64], out: &mut [f64]) -> Result<usize> {
+        let num_features = self.model.num_features;
+        if row.len() != num_features {
             return Err(Error::InvalidInput(format!(
                 "row has {} features but model expects {}",
                 row.len(),
-                self.model.num_features
+                num_features
             )));
         }
+        let outputs = self.model.num_classes;
+        if out.len() < outputs {
+            return Err(Error::InvalidInput(format!(
+                "output buffer has {} values but model produces {}",
+                out.len(),
+                outputs
+            )));
+        }
+        let out = &mut out[..outputs];
 
         match self.model.objective_kind {
-            ObjectiveKind::Regression => Ok(vec![self.sum_trees(row)?]),
-            ObjectiveKind::Binary => Ok(vec![sigmoid(self.sum_trees(row)?)]),
+            ObjectiveKind::Regression => {
+                out[0] = self.sum_trees(row)?;
+            }
+            ObjectiveKind::Binary => {
+                out[0] = sigmoid(self.sum_trees(row)?);
+            }
             ObjectiveKind::Multiclass => {
-                let mut margins = vec![0.0; self.model.num_classes];
-                for (class_id, margin) in margins.iter_mut().enumerate() {
+                let step = self.model.num_tree_per_iteration;
+                for (class_id, slot) in out.iter_mut().enumerate() {
                     let mut sum = 0.0;
-                    for tree in self
-                        .model
-                        .trees
-                        .iter()
-                        .skip(class_id)
-                        .step_by(self.model.num_tree_per_iteration)
-                    {
+                    for tree in self.model.trees.iter().skip(class_id).step_by(step) {
                         sum += evaluate(tree, row)?;
                     }
-                    *margin = sum;
+                    *slot = sum;
                 }
-                Ok(softmax(&margins))
+                softmax_into(out);
             }
         }
+        Ok(outputs)
     }
 
     /// Predict a batch of rows; each output row is the result of
@@ -85,11 +109,72 @@ impl<'m> Predictor<'m> {
     ///
     /// Returns [`Error::InvalidInput`] if any row has the wrong width.
     pub fn predict_batch(&self, rows: &[&[f64]]) -> Result<Vec<Vec<f64>>> {
-        let mut out = Vec::with_capacity(rows.len());
+        let outputs = self.model.num_classes;
+        let total = rows
+            .len()
+            .checked_mul(outputs)
+            .ok_or_else(|| Error::InvalidInput("batch output size overflows usize".to_string()))?;
+        let mut flat = vec![0.0; total];
+        let written = self.predict_batch_into(rows, &mut flat)?;
+        flat.truncate(written);
+        Ok(flat.chunks_exact(outputs).map(<[f64]>::to_vec).collect())
+    }
+
+    /// Predict a batch of rows into a flat row-major `out` buffer, returning
+    /// the total number of values written.
+    ///
+    /// Row `i` occupies `out[i * k..(i + 1) * k]` where `k` is the number of
+    /// values per row (`num_classes()`), identical to the values returned by
+    /// [`Predictor::predict_one_multi`]. Only the first `rows.len() * k` slots
+    /// of `out` are written.
+    ///
+    /// Row widths are validated sequentially before any output is written, so
+    /// the error for the first malformed row matches the per-row APIs. Returns
+    /// [`Error::InvalidInput`] when a row has the wrong width or `out` is too
+    /// small for the whole batch.
+    ///
+    /// With the optional `parallel` feature enabled, rows are evaluated in
+    /// parallel with identical per-row arithmetic; results are bit-identical to
+    /// the sequential path.
+    pub fn predict_batch_into(&self, rows: &[&[f64]], out: &mut [f64]) -> Result<usize> {
+        let num_features = self.model.num_features;
         for row in rows {
-            out.push(self.predict_one_multi(row)?);
+            if row.len() != num_features {
+                return Err(Error::InvalidInput(format!(
+                    "row has {} features but model expects {}",
+                    row.len(),
+                    num_features
+                )));
+            }
         }
-        Ok(out)
+        let outputs = self.model.num_classes;
+        let total = rows
+            .len()
+            .checked_mul(outputs)
+            .ok_or_else(|| Error::InvalidInput("batch output size overflows usize".to_string()))?;
+        if out.len() < total {
+            return Err(Error::InvalidInput(format!(
+                "output buffer has {} values but batch produces {}",
+                out.len(),
+                total
+            )));
+        }
+        let out = &mut out[..total];
+
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            out.par_chunks_mut(outputs)
+                .zip(rows.par_iter())
+                .try_for_each(|(chunk, row)| self.predict_one_into(row, chunk).map(|_| ()))?;
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            for (chunk, row) in out.chunks_mut(outputs).zip(rows.iter()) {
+                self.predict_one_into(row, chunk)?;
+            }
+        }
+        Ok(total)
     }
 
     fn sum_trees(&self, row: &[f64]) -> Result<f64> {
@@ -111,34 +196,46 @@ fn evaluate(tree: &Tree, row: &[f64]) -> Result<f64> {
 /// invariant is violated. Parsed models have already passed the stronger
 /// eager validation in `model.rs`.
 fn evaluate_tree(tree: &Tree, row: &[f64]) -> Option<f64> {
-    if tree.split_feature.is_empty() {
+    let nodes = &tree.nodes;
+    if nodes.is_empty() {
         return tree.leaf_value.first().copied();
     }
 
     let mut node = 0usize;
     loop {
-        let feature = *tree.split_feature.get(node)?;
-        let decision = *tree.decision_type.get(node)?;
-        let threshold = *tree.threshold.get(node)?;
-        let left = *tree.left_child.get(node)?;
-        let right = *tree.right_child.get(node)?;
-        let value = *row.get(feature)?;
+        // SAFETY: `parse_tree`/`validate_links` in model.rs guarantee that the
+        // root is node 0, every positive child id is a valid split-node index
+        // in `0..nodes.len()`, the graph is acyclic, and this loop only follows
+        // such child ids. `nodes` is non-empty (checked above).
+        let packed = unsafe { nodes.get_unchecked(node) };
+        let feature = packed.feature as usize;
+        // SAFETY: `parse_tree` validated every split_feature is smaller than
+        // `num_features`, and every public prediction entry point validates
+        // `row.len() == num_features` before calling this evaluator.
+        let value = unsafe { *row.get_unchecked(feature) };
 
-        let go_left = if decision & 1 != 0 {
-            categorical_go_left(tree, node, decision, value)?
+        let go_left = if packed.is_categorical() {
+            categorical_go_left(tree, packed, value)?
         } else {
-            numerical_go_left(value, threshold, decision)
+            numerical_go_left(value, packed.threshold, packed.decision)
         };
-        let child = if go_left { left } else { right };
+        let child = if go_left {
+            packed.left_child
+        } else {
+            packed.right_child
+        };
         if child < 0 {
             let leaf = leaf_index(child, tree.leaf_value.len())?;
-            return tree.leaf_value.get(leaf).copied();
+            // SAFETY: validate_links requires every leaf id to map into
+            // `0..num_leaves` and `parse_tree` requires leaf_value.len() ==
+            // num_leaves, so `leaf` is in bounds and never panics.
+            return Some(unsafe { *tree.leaf_value.get_unchecked(leaf) });
         }
-        node = split_index(child, tree.split_feature.len())?;
+        node = split_index(child, nodes.len())?;
     }
 }
 
-fn numerical_go_left(value: f64, threshold: f64, decision: i64) -> bool {
+fn numerical_go_left(value: f64, threshold: f64, decision: u8) -> bool {
     if value.is_nan() && ((decision >> 2) & 3) == 2 {
         return decision & 2 != 0;
     }
@@ -155,9 +252,9 @@ fn numerical_go_left(value: f64, threshold: f64, decision: i64) -> bool {
     }
 }
 
-fn categorical_go_left(tree: &Tree, node: usize, decision: i64, value: f64) -> Option<bool> {
+fn categorical_go_left(tree: &Tree, packed: &PackedNode, value: f64) -> Option<bool> {
     if value.is_nan() {
-        return Some(decision & 2 != 0);
+        return Some(packed.decision & 2 != 0);
     }
 
     // Rust's float-to-integer cast truncates toward zero, as required by the
@@ -167,10 +264,18 @@ fn categorical_go_left(tree: &Tree, node: usize, decision: i64, value: f64) -> O
     if code < 0 {
         return Some(false);
     }
-    let ordinal = tree.cat_ordinal.get(node).and_then(|ordinal| *ordinal)?;
-    let start = *tree.cat_boundaries.get(ordinal)?;
-    let end = *tree.cat_boundaries.get(ordinal.checked_add(1)?)?;
-    let range_len = end.checked_sub(start)?;
+    if packed.cat_ordinal == PackedNode::NO_CAT_ORDINAL {
+        return None;
+    }
+    let ordinal = packed.cat_ordinal as usize;
+    // SAFETY: parse_categorical_fields validated that `cat_boundaries` has
+    // `cat_count + 1` entries, starts at 0, is monotonic, and that its last
+    // entry is <= `cat_threshold.len()`. `parse_tree` assigned `cat_ordinal`
+    // consecutively in `0..cat_count` to nodes whose decision bit 0 is set,
+    // which is exactly when `is_categorical()` routes here.
+    let start = unsafe { *tree.cat_boundaries.get_unchecked(ordinal) };
+    let end = unsafe { *tree.cat_boundaries.get_unchecked(ordinal + 1) };
+    let range_len = end - start;
     let word_index = match usize::try_from(code / 32) {
         Ok(index) => index,
         Err(_) => return Some(false),
@@ -178,8 +283,9 @@ fn categorical_go_left(tree: &Tree, node: usize, decision: i64, value: f64) -> O
     if word_index >= range_len {
         return Some(false);
     }
-    let word_position = start.checked_add(word_index)?;
-    let word = *tree.cat_threshold.get(word_position)?;
+    // SAFETY: word_index < end - start implies start + word_index < end, and
+    // end <= cat_threshold.len() from parse-time validation.
+    let word = unsafe { *tree.cat_threshold.get_unchecked(start + word_index) };
     let bit = (code % 32) as u32;
     Some(word & (1u64 << bit) != 0)
 }
@@ -193,9 +299,13 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 
-fn softmax(margins: &[f64]) -> Vec<f64> {
-    let max = margins.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let exp: Vec<f64> = margins.iter().map(|margin| (margin - max).exp()).collect();
-    let sum: f64 = exp.iter().sum();
-    exp.into_iter().map(|value| value / sum).collect()
+fn softmax_into(values: &mut [f64]) {
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for value in values.iter_mut() {
+        *value = (*value - max).exp();
+    }
+    let sum: f64 = values.iter().sum();
+    for value in values.iter_mut() {
+        *value /= sum;
+    }
 }

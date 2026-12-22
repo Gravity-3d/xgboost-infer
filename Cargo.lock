@@ -43,8 +43,10 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "catboost-infer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "criterion",
+ "rayon",
  "serde_json",
 ]
 
@@ -265,8 +267,10 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "lightgbm-infer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "criterion",
+ "rayon",
  "serde_json",
 ]
 
@@ -590,9 +594,10 @@ dependencies = [
 
 [[package]]
 name = "xgboost-infer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "criterion",
+ "rayon",
  "serde",
  "serde_json",
 ]

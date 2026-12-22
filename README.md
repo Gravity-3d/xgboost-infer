@@ -83,6 +83,8 @@ let model = Model::from_ubjson(&bytes)?;
 | `predict_one` | `fn predict_one(&self, row: &[f64]) -> Result<f64>` | Single row. `reg:squarederror`: raw margin. `binary:logistic`: probability. `multi:softprob`: **returns `Err`** — use `predict_one_multi`. |
 | `predict_one_multi` | `fn predict_one_multi(&self, row: &[f64]) -> Result<Vec<f64>>` | Single row. `multi:softprob`: `num_classes()` probabilities summing to 1. Also works for the other objectives (same output as `predict_one`, boxed). |
 | `predict_batch` | `fn predict_batch(&self, rows: &[&[f64]]) -> Result<Vec<Vec<f64>>>` | Many rows in one call, same per-row semantics as `predict_one` (so `multi:softprob` rows must go through `predict_one_multi` per row). |
+| `predict_one_into` | `fn predict_one_into(&self, row: &[f64], out: &mut [f64]) -> Result<usize>` | Single row into a caller buffer, zero allocations. Returns the count written: 1 for reg/binary, `num_classes()` for softprob. |
+| `predict_batch_into` | `fn predict_batch_into(&self, rows: &[&[f64]], out: &mut [f64]) -> Result<usize>` | Many rows into one flat row-major caller buffer; returns the total values written. |
 | `predict_one_named` | `fn predict_one_named(&self, features: &[(&str, f64)]) -> Result<f64>` | Name-keyed single row, pairs in any order. Unknown or duplicate name -> `Err`; a model feature with no provided value behaves as missing (NaN routing). Requires a model trained with feature names. |
 | `predict_one_multi_named` | `fn predict_one_multi_named(&self, features: &[(&str, f64)]) -> Result<Vec<f64>>` | Same, one value per output (`multi:softprob`). |
 
@@ -125,6 +127,18 @@ with `gcc` against the staticlib and run in CI on every push.
 * **Accumulation**: leaf contributions are accumulated in `f64`, so outputs
   match `libxgboost`'s own `f32` outputs within one float32 ULP.
 
+## Performance
+
+The tree walk runs over packed 24-byte nodes and the prediction paths are
+allocation-free; `predict_one_into` / `predict_batch_into` avoid per-row
+`Vec` churn entirely. An optional `parallel` cargo feature (rayon, off by
+default) parallelizes batch prediction - outputs stay bit-identical, but
+the thread-pool floor means it only pays off for large batches (measured
+break-even around 1000 rows; 3-4.6x at 10 000 rows). Measured numbers
+against the `libxgboost` / `lib_lightgbm` C APIs and the official Python
+APIs - on the same committed fixtures - live in
+[BENCHMARKS.md](BENCHMARKS.md) (informational only; nothing in CI gates on
+them).
 ## WebAssembly
 
 The crate compiles for `wasm32-unknown-unknown` (verified: `cargo build
@@ -150,6 +164,9 @@ libraries with one pure-Rust, inference-only API shape:
   runtime dependencies, the same API shape.
 * [`catboost-infer`](catboost-infer) - CatBoost JSON export dumps (oblivious
   trees), the same API shape.
+
+All three crates share the same API surface, including the zero-allocation
+*_into APIs and the optional parallel feature.
 
 ## Regenerating parity fixtures
 

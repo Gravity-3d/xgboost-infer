@@ -1304,3 +1304,186 @@ fn rejects_non_finite_base_score() {
         expect_invalid_model(&value, "base_score");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Caller-provided output buffers (wave 6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn predict_one_into_writes_expected_shapes_and_checks_buffers() {
+    let reg = parse_value(&base_model(
+        "reg:squarederror",
+        2,
+        0,
+        "[0.5]",
+        vec![one_split_tree()],
+        Some(json!([0])),
+    ));
+    let predictor = Predictor::new(&reg);
+    let mut out = [99.0; 2];
+    assert_eq!(
+        predictor.predict_one_into(&[0.25, 0.0], &mut out).unwrap(),
+        1
+    );
+    assert_eq!(out, [-0.5, 99.0]);
+
+    let binary = parse_value(&base_model(
+        "binary:logistic",
+        1,
+        0,
+        "[0.5]",
+        vec![leaf_tree(0.0)],
+        None,
+    ));
+    let mut binary_out = [0.0];
+    assert_eq!(
+        Predictor::new(&binary)
+            .predict_one_into(&[0.0], &mut binary_out)
+            .unwrap(),
+        1
+    );
+    assert_eq!(binary_out[0], 0.5);
+
+    let soft = parse_value(&base_model(
+        "multi:softprob",
+        1,
+        3,
+        "[0.1,0.2,0.3]",
+        vec![],
+        Some(json!([])),
+    ));
+    let soft_predictor = Predictor::new(&soft);
+    let mut soft_out = [0.0; 4];
+    assert_eq!(
+        soft_predictor
+            .predict_one_into(&[0.0], &mut soft_out)
+            .unwrap(),
+        3
+    );
+    let expected = soft_predictor.predict_one_multi(&[0.0]).unwrap();
+    assert_eq!(&soft_out[..3], expected.as_slice());
+    assert_eq!(soft_out[3], 0.0);
+
+    assert!(matches!(
+        soft_predictor.predict_one_into(&[], &mut soft_out),
+        Err(Error::InvalidInput(_))
+    ));
+    let mut empty: [f64; 0] = [];
+    assert!(matches!(
+        predictor.predict_one_into(&[0.25, 0.0], &mut empty),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn predict_batch_into_is_flat_bit_identical_and_validates() {
+    let model = parse_value(&base_model(
+        "multi:softprob",
+        2,
+        2,
+        "[0.0,0.0]",
+        vec![one_split_tree(), leaf_tree(0.0)],
+        Some(json!([0, 1])),
+    ));
+    let predictor = Predictor::new(&model);
+    let rows = [[0.25, 0.0], [0.75, 0.0], [f64::NAN, 0.0]];
+    let row_refs: Vec<&[f64]> = rows.iter().map(|row| row.as_slice()).collect();
+    let expected = predictor.predict_batch(&row_refs).unwrap();
+    let width = model.num_classes();
+    let mut flat = vec![0.0; rows.len() * width];
+    assert_eq!(
+        predictor.predict_batch_into(&row_refs, &mut flat).unwrap(),
+        rows.len() * width
+    );
+    for (actual, expected_row) in flat.chunks_exact(width).zip(expected.iter()) {
+        assert_eq!(actual, expected_row.as_slice());
+    }
+
+    // The allocating and into APIs delegate to the same operation order.
+    let mut one = vec![0.0; width];
+    assert_eq!(
+        predictor.predict_one_into(row_refs[0], &mut one).unwrap(),
+        width
+    );
+    assert_eq!(one.as_slice(), expected[0].as_slice());
+
+    let mut too_small = vec![0.0; rows.len() * width - 1];
+    assert!(matches!(
+        predictor.predict_batch_into(&row_refs, &mut too_small),
+        Err(Error::InvalidInput(_))
+    ));
+
+    let good = [0.25, 0.0];
+    let bad = [0.0];
+    let sequential = match predictor.predict_batch(&[&good, &bad]) {
+        Err(error) => error,
+        Ok(_) => panic!("expected sequential batch to reject bad row"),
+    };
+    let into = match predictor.predict_batch_into(&[&good, &bad], &mut flat) {
+        Err(error) => error,
+        Ok(_) => panic!("expected flat batch to reject bad row"),
+    };
+    match (sequential, into) {
+        (Error::InvalidInput(sequential), Error::InvalidInput(into)) => {
+            assert_eq!(sequential, into)
+        }
+        other => panic!("expected InvalidInput errors, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_batch_apis_match_sequential_rows_bit_identically() {
+    let model = parse_value(&base_model(
+        "multi:softprob",
+        2,
+        2,
+        "[0.0,0.0]",
+        vec![one_split_tree(), leaf_tree(0.0)],
+        Some(json!([0, 1])),
+    ));
+    let predictor = Predictor::new(&model);
+    let rows = [[0.25, 0.0], [0.75, 0.0], [f64::NAN, 0.0]];
+    let row_refs: Vec<&[f64]> = rows.iter().map(|row| row.as_slice()).collect();
+    let expected: Vec<Vec<f64>> = row_refs
+        .iter()
+        .map(|row| predictor.predict_one_multi(row).unwrap())
+        .collect();
+
+    let batch = predictor.predict_batch(&row_refs).unwrap();
+    assert_eq!(batch.len(), expected.len());
+    for (actual, expected_row) in batch.iter().zip(expected.iter()) {
+        assert_eq!(actual.as_slice(), expected_row.as_slice());
+    }
+
+    let width = model.num_classes();
+    let mut flat = vec![0.0; rows.len() * width];
+    assert_eq!(
+        predictor.predict_batch_into(&row_refs, &mut flat).unwrap(),
+        rows.len() * width
+    );
+    for (actual, expected_row) in flat.chunks_exact(width).zip(expected.iter()) {
+        assert_eq!(actual, expected_row.as_slice());
+    }
+}
+
+#[test]
+fn wide_rows_use_the_heap_fallback_without_changing_values() {
+    let mut tree = one_split_tree();
+    tree["split_indices"] = json!([129, 129, 129]);
+    let model = parse_value(&base_model(
+        "reg:squarederror",
+        130,
+        0,
+        "[0.0]",
+        vec![tree],
+        None,
+    ));
+    let predictor = Predictor::new(&model);
+    let mut row = vec![0.0; 130];
+    row[129] = 0.25;
+    let mut out = [0.0];
+    assert_eq!(predictor.predict_one_into(&row, &mut out).unwrap(), 1);
+    assert_eq!(out[0], -1.0);
+    assert_eq!(out[0], predictor.predict_one_multi(&row).unwrap()[0]);
+}

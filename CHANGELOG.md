@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-22
+
+### Added
+
+- Zero-allocation prediction APIs: `Predictor::predict_one_into(row, out)`
+  and `Predictor::predict_batch_into(rows, out)` write results into
+  caller-provided buffers (row-major for batches) and return the number of
+  values written; the existing `predict_one`, `predict_one_multi`, and
+  `predict_batch` delegate to them with identical results and identical
+  error messages for malformed rows.
+- Optional `parallel` cargo feature: rayon-based batch parallelism, OFF by
+  default. The default build gains no new dependencies, and per-row
+  arithmetic is unchanged, so parallel and sequential outputs are
+  bit-identical (tested). The rayon pool only pays off for large batches
+  (measured break-even around 1000 rows; see BENCHMARKS.md).
+- Benchmarks: batch-scaling benches (1-10000 rows) for all three crates,
+  a Python-side external baseline using the fixture-generating library
+  versions, and a standalone C-API FFI baseline (`bench-ffi/`, excluded
+  from the workspace and from the published file set). Numbers and
+  methodology in BENCHMARKS.md.
+
+### Changed
+
+- Tree evaluation storage: the seven parallel node arrays are now a single
+  packed array of 24-byte nodes (children, feature index, quantized
+  threshold, and split/default flags in one struct; category lists in a
+  side table). Same f32 quantization, same per-row accumulation order,
+  same outputs; 15-28% faster batch prediction on the committed fixtures.
+
+### Notes
+
+- Bit-identical by construction and by test: all 633 parity rows, the 11
+  UBJSON twins, and the hardening battery are unchanged and green.
+- Published file set unchanged (measurement scratch is package-excluded).
 ## [0.2.0] - 2026-12-22
 
 ### Added
@@ -97,3 +131,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [0.1.0]: https://github.com/Gravity-3d/xgboost-infer/releases/tag/v0.1.0
 [0.2.0]: https://github.com/Gravity-3d/xgboost-infer/releases/tag/v0.2.0
+[0.2.1]: https://github.com/Gravity-3d/xgboost-infer/releases/tag/v0.2.1

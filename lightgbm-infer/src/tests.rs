@@ -139,3 +139,176 @@ fn wrong_row_width_is_invalid_input() {
         Err(Error::InvalidInput(message)) if message.contains("feature")
     ));
 }
+
+fn two_leaf_tree(index: usize, threshold: f64, left: f64, right: f64) -> String {
+    format!(
+        "Tree={index}\nnum_leaves=2\nsplit_feature=0\nthreshold={threshold}\ndecision_type=2\nleft_child=-1\nright_child=-2\nleaf_value={left} {right}\n\n"
+    )
+}
+
+fn multiclass_fixture_model() -> Model {
+    let text = format!(
+        "tree\nversion=v4\nnum_class=2\nnum_tree_per_iteration=2\nmax_feature_idx=0\nobjective=multiclass num_class:2\n\n{}{}{}{}",
+        two_leaf_tree(0, 0.5, 1.25, -0.75),
+        two_leaf_tree(1, -0.25, -0.5, 0.875),
+        two_leaf_tree(2, 0.0, 2.5, 0.125),
+        two_leaf_tree(3, 100.0, -1.5, 3.0)
+    );
+    Model::from_str(&text).expect("valid multiclass model")
+}
+
+#[test]
+fn predict_one_into_and_batch_into_match_vec_apis_bitwise() {
+    let model = multiclass_fixture_model();
+    let predictor = Predictor::new(&model);
+    let rows: [&[f64]; 4] = [&[0.0], &[1.0], &[f64::NAN], &[-0.5]];
+    for row in rows {
+        let expected = predictor.predict_one_multi(row).unwrap();
+        assert_eq!(expected.len(), 2);
+        let mut out = [f64::NAN; 4];
+        let written = predictor.predict_one_into(row, &mut out).unwrap();
+        assert_eq!(written, expected.len());
+        for (got, want) in out[..expected.len()].iter().zip(expected.iter()) {
+            assert_eq!(got.to_bits(), want.to_bits(), "row {row:?}");
+        }
+        assert!(
+            out[2].is_nan() && out[3].is_nan(),
+            "predict_one_into must not touch slots past the written count"
+        );
+    }
+
+    let expected_batch = predictor.predict_batch(&rows).unwrap();
+    let mut flat = vec![f64::NAN; rows.len() * 2];
+    let written = predictor.predict_batch_into(&rows, &mut flat).unwrap();
+    assert_eq!(written, rows.len() * 2);
+    for (got_row, want_row) in flat.chunks_exact(2).zip(expected_batch.iter()) {
+        for (got, want) in got_row.iter().zip(want_row.iter()) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+
+    // Scalar (regression) model path.
+    let scalar = Model::from_str(&one_split("0.5", "2")).unwrap();
+    let sp = Predictor::new(&scalar);
+    for row in [&[0.25][..], &[0.75][..], &[f64::NAN][..]] {
+        let want = sp.predict_one(row).unwrap();
+        let mut out = [0.0f64; 1];
+        assert_eq!(sp.predict_one_into(row, &mut out).unwrap(), 1);
+        assert_eq!(out[0].to_bits(), want.to_bits());
+    }
+
+    // Categorical bitset path, including NaN and unseen codes.
+    let cm = Model::from_str(&categorical_model("1")).unwrap();
+    let cp = Predictor::new(&cm);
+    let cat_rows: [&[f64]; 5] = [&[0.0], &[1.0], &[32.0], &[7.0], &[f64::NAN]];
+    let expected_cat = cp.predict_batch(&cat_rows).unwrap();
+    let mut cat_flat = [f64::NAN; 5];
+    assert_eq!(cp.predict_batch_into(&cat_rows, &mut cat_flat).unwrap(), 5);
+    for (got, want) in cat_flat.iter().zip(expected_cat.iter()) {
+        assert_eq!(got.to_bits(), want[0].to_bits());
+    }
+}
+
+#[test]
+fn into_apis_report_invalid_input_without_panicking() {
+    let model = multiclass_fixture_model();
+    let predictor = Predictor::new(&model);
+
+    let mut out = [0.0f64; 2];
+    match predictor.predict_one_into(&[], &mut out) {
+        Err(Error::InvalidInput(msg)) => assert!(msg.contains("feature"), "{msg}"),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    match predictor.predict_one_into(&[0.0, 1.0], &mut out) {
+        Err(Error::InvalidInput(msg)) => assert!(msg.contains("feature"), "{msg}"),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    let mut small = [0.0f64; 1];
+    match predictor.predict_one_into(&[0.0], &mut small) {
+        Err(Error::InvalidInput(msg)) => assert!(msg.contains("output"), "{msg}"),
+        other => panic!("expected InvalidInput for small out, got {other:?}"),
+    }
+
+    let rows: [&[f64]; 2] = [&[0.0], &[1.0]];
+    let mut one = [0.0f64; 1];
+    assert!(matches!(
+        predictor.predict_batch_into(&rows, &mut one),
+        Err(Error::InvalidInput(msg)) if msg.contains("output")
+    ));
+
+    // First-bad-row width validation runs before any output is written, even
+    // when the output buffer is also too small.
+    let bad_last: [&[f64]; 3] = [&[0.0], &[1.0], &[0.0, 0.0]];
+    let mut empty: [f64; 0] = [];
+    match predictor.predict_batch_into(&bad_last, &mut empty) {
+        Err(Error::InvalidInput(msg)) => assert!(msg.contains("feature"), "{msg}"),
+        other => panic!("expected InvalidInput for bad row, got {other:?}"),
+    }
+    let bad_first: [&[f64]; 2] = [&[], &[1.0]];
+    let mut big = [0.0f64; 8];
+    assert!(matches!(
+        predictor.predict_batch_into(&bad_first, &mut big),
+        Err(Error::InvalidInput(msg)) if msg.contains("feature")
+    ));
+
+    // Empty batch succeeds with zero outputs written.
+    let empty_rows: [&[f64]; 0] = [];
+    let mut none = [0.0f64; 0];
+    assert_eq!(
+        predictor
+            .predict_batch_into(&empty_rows, &mut none)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn batch_into_matches_sequential_row_loop_bitwise() {
+    let model = multiclass_fixture_model();
+    let predictor = Predictor::new(&model);
+    let data: Vec<[f64; 1]> = (0..96)
+        .map(|i| {
+            let value = if i % 13 == 0 {
+                f64::NAN
+            } else {
+                (i as f64 - 41.0) / 8.0
+            };
+            [value]
+        })
+        .collect();
+    let rows: Vec<&[f64]> = data.iter().map(|row| &row[..]).collect();
+    let mut flat = vec![f64::NAN; rows.len() * model.num_classes()];
+    let written = predictor.predict_batch_into(&rows, &mut flat).unwrap();
+    assert_eq!(written, rows.len() * model.num_classes());
+    for (index, row) in rows.iter().enumerate() {
+        let want = predictor.predict_one_multi(row).unwrap();
+        let got = &flat[index * 2..index * 2 + 2];
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert_eq!(g.to_bits(), w.to_bits(), "row {index}");
+        }
+    }
+    // Same check through a categorical model so bitset lookups are also
+    // covered under both the sequential and parallel batch paths.
+    let cm = Model::from_str(&categorical_model("1")).unwrap();
+    let cp = Predictor::new(&cm);
+    let cat_data: Vec<[f64; 1]> = (0..70)
+        .map(|i| {
+            [if i % 11 == 0 {
+                f64::NAN
+            } else {
+                i as f64 - 5.0
+            }]
+        })
+        .collect();
+    let cat_rows: Vec<&[f64]> = cat_data.iter().map(|row| &row[..]).collect();
+    let mut cat_flat = vec![0.0; cat_rows.len()];
+    assert_eq!(
+        cp.predict_batch_into(&cat_rows, &mut cat_flat).unwrap(),
+        cat_rows.len()
+    );
+    for (index, row) in cat_rows.iter().enumerate() {
+        let want = cp.predict_one(row).unwrap();
+        assert_eq!(cat_flat[index].to_bits(), want.to_bits(), "cat row {index}");
+    }
+}
