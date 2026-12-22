@@ -1,5 +1,11 @@
 # xgboost-infer
 
+[![CI](https://github.com/Gravity-3d/xgboost-infer/actions/workflows/ci.yml/badge.svg)](https://github.com/Gravity-3d/xgboost-infer/actions/workflows/ci.yml)
+[![xgboost-infer](https://img.shields.io/crates/v/xgboost-infer)](https://crates.io/crates/xgboost-infer)
+[![lightgbm-infer](https://img.shields.io/crates/v/lightgbm-infer)](https://crates.io/crates/lightgbm-infer)
+[![catboost-infer](https://img.shields.io/crates/v/catboost-infer)](https://crates.io/crates/catboost-infer)
+[![docs.rs](https://img.shields.io/docsrs/xgboost-infer)](https://docs.rs/xgboost-infer)
+
 Pure-Rust inference for XGBoost models: load the JSON dump produced by
 `Booster.save_model()` and predict with results identical to XGBoost itself —
 with **zero `libxgboost` / C++ at runtime**. The only dependencies are
