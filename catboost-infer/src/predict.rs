@@ -1,6 +1,6 @@
 //! Prediction engine for parsed CatBoost oblivious trees.
 
-use crate::model::{Feature, NanTreatment, ObjectiveKind, Split, Tree};
+use crate::model::{ObjectiveKind, Tree};
 use crate::{Error, Model, Result};
 
 /// Evaluates a [`Model`] against feature rows.
@@ -35,10 +35,9 @@ impl<'m> Predictor<'m> {
                     .to_string(),
             ));
         }
-        self.predict_one_multi(row)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::InvalidInput("model produced no output".to_string()))
+        let mut out = [0.0f64; 1];
+        self.predict_one_into(row, &mut out)?;
+        Ok(out[0])
     }
 
     /// Predict a single row, returning one value per output:
@@ -51,45 +50,76 @@ impl<'m> Predictor<'m> {
     /// Returns [`Error::InvalidInput`] when `row.len()` does not match the
     /// model's feature count.
     pub fn predict_one_multi(&self, row: &[f64]) -> Result<Vec<f64>> {
-        if row.len() != self.model.num_features {
+        let mut out = vec![0.0; self.model.num_classes];
+        self.predict_one_into(row, &mut out)?;
+        Ok(out)
+    }
+
+    /// Predict a single row into caller-provided `out`, returning the number
+    /// of values written.
+    ///
+    /// Writes `num_classes()` values (`1` for `RMSE`/`Logloss`,
+    /// `num_classes()` softmax probabilities for `MultiClass`) without
+    /// allocating. Only the first `num_classes()` slots of `out` are touched.
+    ///
+    /// Returns [`Error::InvalidInput`] when `row.len()` does not match the
+    /// model's feature count or when `out` is smaller than the number of
+    /// outputs.
+    pub fn predict_one_into(&self, row: &[f64], out: &mut [f64]) -> Result<usize> {
+        let num_features = self.model.num_features;
+        if row.len() != num_features {
             return Err(Error::InvalidInput(format!(
                 "row has {} features but model expects {}",
                 row.len(),
-                self.model.num_features
+                num_features
             )));
         }
-
         let dim = self.model.num_classes;
-        let mut acc = vec![0.0; dim];
+        if out.len() < dim {
+            return Err(Error::InvalidInput(format!(
+                "output buffer has {} values but model produces {}",
+                out.len(),
+                dim
+            )));
+        }
+        let out = &mut out[..dim];
+        out.fill(0.0);
+
         for tree in &self.model.trees {
             let leaf = self.leaf_index(tree, row)?;
             if dim == 1 {
-                let value = *tree.leaf_values.get(leaf).ok_or_else(evaluation_error)?;
-                acc[0] += value;
+                // SAFETY: parse_tree validated leaf_values.len() == 2^depth
+                // (for dim 1), depth is validated <= 63 and checked_leaf_count
+                // requires depth < usize::BITS, and leaf_index only sets bits
+                // 0..depth-1, so leaf < 2^depth and is in bounds.
+                out[0] += unsafe { *tree.leaf_values.get_unchecked(leaf) };
             } else {
-                let base = leaf.checked_mul(dim).ok_or_else(evaluation_error)?;
-                for (class_index, slot) in acc.iter_mut().enumerate() {
-                    let offset = base.checked_add(class_index).ok_or_else(evaluation_error)?;
-                    let value = *tree.leaf_values.get(offset).ok_or_else(evaluation_error)?;
-                    *slot += value;
+                let base = leaf * dim;
+                // SAFETY: leaf < 2^depth and parse_tree validated
+                // leaf_values.len() == 2^depth * dim, so base + class_index
+                // <= (2^depth - 1) * dim + (dim - 1) < leaf_values.len().
+                // base cannot overflow usize because the validated vector
+                // length fits usize and leaf * dim < leaf_values.len().
+                for (class_index, slot) in out.iter_mut().enumerate() {
+                    *slot += unsafe { *tree.leaf_values.get_unchecked(base + class_index) };
                 }
             }
         }
 
         let scale = self.model.scale;
-        let raw: Vec<f64> = acc
-            .iter()
-            .enumerate()
-            .map(|(class_index, &value)| {
-                scale * value + self.model.bias.get(class_index).copied().unwrap_or(0.0)
-            })
-            .collect();
+        let bias = &self.model.bias;
+        for (class_index, slot) in out.iter_mut().enumerate() {
+            *slot = scale * *slot + bias.get(class_index).copied().unwrap_or(0.0);
+        }
 
         match self.model.objective_kind {
-            ObjectiveKind::Rmse => Ok(vec![raw[0]]),
-            ObjectiveKind::Logloss => Ok(vec![1.0 / (1.0 + (-raw[0]).exp())]),
-            ObjectiveKind::MultiClass => Ok(softmax(&raw)),
+            ObjectiveKind::Rmse => {}
+            ObjectiveKind::Logloss => {
+                out[0] = 1.0 / (1.0 + (-out[0]).exp());
+            }
+            ObjectiveKind::MultiClass => softmax_into(out),
         }
+        Ok(dim)
     }
 
     /// Predict a batch of rows; each output row is the result of
@@ -98,53 +128,112 @@ impl<'m> Predictor<'m> {
     ///
     /// Returns [`Error::InvalidInput`] if any row has the wrong width.
     pub fn predict_batch(&self, rows: &[&[f64]]) -> Result<Vec<Vec<f64>>> {
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(self.predict_one_multi(row)?);
-        }
-        Ok(out)
+        let outputs = self.model.num_classes;
+        let total = rows
+            .len()
+            .checked_mul(outputs)
+            .ok_or_else(|| Error::InvalidInput("batch output size overflows usize".to_string()))?;
+        let mut flat = vec![0.0; total];
+        let written = self.predict_batch_into(rows, &mut flat)?;
+        flat.truncate(written);
+        Ok(flat.chunks_exact(outputs).map(<[f64]>::to_vec).collect())
     }
 
+    /// Predict a batch of rows into a flat row-major `out` buffer, returning
+    /// the total number of values written.
+    ///
+    /// Row `i` occupies `out[i * k..(i + 1) * k]` where `k` is the number of
+    /// values per row (`num_classes()`), identical to the values returned by
+    /// [`Predictor::predict_one_multi`]. Only the first `rows.len() * k` slots
+    /// of `out` are written.
+    ///
+    /// Row widths are validated sequentially before any output is written, so
+    /// the error for the first malformed row matches the per-row APIs. Returns
+    /// [`Error::InvalidInput`] when a row has the wrong width or `out` is too
+    /// small for the whole batch.
+    ///
+    /// With the optional `parallel` feature enabled, rows are evaluated in
+    /// parallel with identical per-row arithmetic; results are bit-identical to
+    /// the sequential path.
+    pub fn predict_batch_into(&self, rows: &[&[f64]], out: &mut [f64]) -> Result<usize> {
+        let num_features = self.model.num_features;
+        for row in rows {
+            if row.len() != num_features {
+                return Err(Error::InvalidInput(format!(
+                    "row has {} features but model expects {}",
+                    row.len(),
+                    num_features
+                )));
+            }
+        }
+        let outputs = self.model.num_classes;
+        let total = rows
+            .len()
+            .checked_mul(outputs)
+            .ok_or_else(|| Error::InvalidInput("batch output size overflows usize".to_string()))?;
+        if out.len() < total {
+            return Err(Error::InvalidInput(format!(
+                "output buffer has {} values but batch produces {}",
+                out.len(),
+                total
+            )));
+        }
+        let out = &mut out[..total];
+
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            out.par_chunks_mut(outputs)
+                .zip(rows.par_iter())
+                .try_for_each(|(chunk, row)| self.predict_one_into(row, chunk).map(|_| ()))?;
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            for (chunk, row) in out.chunks_mut(outputs).zip(rows.iter()) {
+                self.predict_one_into(row, chunk)?;
+            }
+        }
+        Ok(total)
+    }
+
+    #[inline]
     fn leaf_index(&self, tree: &Tree, row: &[f64]) -> Result<usize> {
         let mut index = 0usize;
-        for (level, split) in tree.splits.iter().enumerate() {
-            let feature = self
-                .model
-                .features
-                .get(split.feature)
-                .ok_or_else(evaluation_error)?;
-            let value = *row
-                .get(feature.flat_feature_index)
-                .ok_or_else(evaluation_error)?;
-            if feature_bit(feature, split, value) {
-                let shift = u32::try_from(level).map_err(|_| evaluation_error())?;
-                let bit = 1usize.checked_shl(shift).ok_or_else(evaluation_error)?;
+        let mut bit = 1usize;
+        for split in &tree.splits {
+            let feature = split.feature as usize;
+            // SAFETY: parse_tree resolved every split to a flat feature index
+            // that is less than num_features (flat indices are a permutation of
+            // 0..num_features for numeric-only models), and every public entry
+            // point validates row.len() == num_features before evaluation.
+            let value = unsafe { *row.get_unchecked(feature) };
+            let go_right = if value.is_nan() {
+                split.nan_routes_true()
+            } else {
+                // libcatboost quantizes input features to f32 before comparing
+                // with f32-representable borders; equality yields bit 0
+                // (strict `>`).
+                ((value as f32) as f64) > split.border
+            };
+            if go_right {
                 index |= bit;
             }
+            // SAFETY: parse_tree rejects depth > 63 and checked_leaf_count
+            // rejects depth >= usize::BITS, so `bit` starts at 1 and shifts
+            // exactly depth times without overflowing usize.
+            bit <<= 1;
         }
         Ok(index)
     }
 }
 
-fn evaluation_error() -> Error {
-    Error::InvalidModel("tree evaluation failed; model failed validation".to_string())
-}
-
-/// Bit for one oblivious split: strict `>` after f32 quantization for numeric
-/// inputs, and treatment-dependent routing for NaN.
-fn feature_bit(feature: &Feature, split: &Split, value: f64) -> bool {
-    if value.is_nan() {
-        feature.nan_treatment == NanTreatment::True
-    } else {
-        // libcatboost quantizes input features to f32 before comparing with
-        // f32-representable borders; equality yields bit 0 (strict `>`).
-        ((value as f32) as f64) > split.border
+fn softmax_into(values: &mut [f64]) {
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for value in values.iter_mut() {
+        *value = (*value - max).exp();
     }
-}
-
-fn softmax(margins: &[f64]) -> Vec<f64> {
-    let max = margins.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let exp: Vec<f64> = margins.iter().map(|margin| (margin - max).exp()).collect();
-    let sum: f64 = exp.iter().sum();
-    exp.into_iter().map(|value| value / sum).collect()
+    let sum: f64 = values.iter().sum();
+    for value in values.iter_mut() {
+        *value /= sum;
+    }
 }

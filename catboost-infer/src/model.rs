@@ -34,17 +34,30 @@ pub(crate) struct Feature {
     pub(crate) nan_treatment: NanTreatment,
 }
 
-/// One level of an oblivious tree.
-#[derive(Debug, Clone)]
-pub(crate) struct Split {
-    pub(crate) feature: usize,
+/// One level of an oblivious tree, packed for evaluation.
+///
+/// The feature index is the resolved flat feature index; NaN routing is
+/// folded into `nan_flags` (bit 0 = route NaN to bit 1, i.e. `AsTrue`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LevelSplit {
+    pub(crate) feature: u32,
     pub(crate) border: f64,
+    pub(crate) nan_flags: u8,
+}
+
+impl LevelSplit {
+    pub(crate) const NAN_TRUE: u8 = 1;
+
+    #[inline]
+    pub(crate) fn nan_routes_true(&self) -> bool {
+        self.nan_flags & Self::NAN_TRUE != 0
+    }
 }
 
 /// One oblivious tree with levels in `splits` order (level 0 first).
 #[derive(Debug, Clone)]
 pub(crate) struct Tree {
-    pub(crate) splits: Vec<Split>,
+    pub(crate) splits: Vec<LevelSplit>,
     pub(crate) leaf_values: Vec<f64>,
 }
 
@@ -59,7 +72,6 @@ pub struct Model {
     pub(crate) num_classes: usize,
     pub(crate) objective: String,
     pub(crate) objective_kind: ObjectiveKind,
-    pub(crate) features: Vec<Feature>,
     pub(crate) trees: Vec<Tree>,
     pub(crate) scale: f64,
     pub(crate) bias: Vec<f64>,
@@ -186,7 +198,6 @@ impl Model {
             num_classes,
             objective: objective.to_string(),
             objective_kind,
-            features,
             trees,
             scale,
             bias,
@@ -439,6 +450,11 @@ fn parse_tree(
         .as_array()
         .ok_or_else(|| invalid_model(format!("{ctx}.splits must be an array")))?;
     let depth = raw_splits.len();
+    if depth > 63 {
+        return Err(invalid_model(format!(
+            "{ctx}: depth {depth} overflows the supported 63-level leaf index arithmetic"
+        )));
+    }
     let mut splits = Vec::with_capacity(depth);
     for (level, raw_split) in raw_splits.iter().enumerate() {
         let sctx = format!("{ctx}.splits[{level}]");
@@ -471,7 +487,21 @@ fn parse_tree(
             &border_ctx,
         )?;
         validate_border(border, &border_ctx)?;
-        splits.push(Split { feature, border });
+        let feature_info = &features[feature];
+        let flat = u32::try_from(feature_info.flat_feature_index).map_err(|_| {
+            invalid_model(format!(
+                "{sctx}.float_feature_index = {feature} resolves to a flat feature index that exceeds u32"
+            ))
+        })?;
+        let nan_flags = match feature_info.nan_treatment {
+            NanTreatment::True => LevelSplit::NAN_TRUE,
+            NanTreatment::Is | NanTreatment::False => 0,
+        };
+        splits.push(LevelSplit {
+            feature: flat,
+            border,
+            nan_flags,
+        });
     }
 
     let raw_leaves = object

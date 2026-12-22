@@ -46,6 +46,7 @@ name = "catboost-infer"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "rayon",
  "serde_json",
 ]
 
