@@ -122,9 +122,9 @@ feature == -2 (TREE_UNDEFINED); the exporter normalizes to the same marker.
 4.8 adaboost_classifier (sklearn 1.7.2 is SAMME-only; the algorithm
     parameter is deprecated and has no effect): per estimator in order, add
     +w to the predicted class column and -w/(K-1) to every other column;
-    decision = accumulated / sum(w). BINARY scalar (mirror sklearn op order
+    decision = accumulated / sum(w) elementwise (each tree contributes zero total across columns). BINARY scalar (mirror sklearn op order
     exactly): d = (-acc0/norm) + (acc1/norm) where norm = sum(w), acc_c =
-    sum of weights of trees predicting class c, and the negation applies to
+    the accumulated zero-sum column (+w predicted class, -w/(K-1) elsewhere): binary acc0 = A0 - A1, acc1 = A1 - A0 with A_c = sum of weights of trees predicting class c, equivalently d = 2*(A1 - A0)/norm in [-2, 2]; the negation applies to
     the already-divided column (sklearn: pred /= norm; pred[:,0] *= -1;
     pred.sum(axis=1)). Predict binary: strict d > 0 -> classes[1] else
     classes[0]; multiclass argmax-first over decision. Proba: binary
