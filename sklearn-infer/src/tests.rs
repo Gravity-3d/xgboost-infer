@@ -2397,3 +2397,154 @@ fn adaboost_guards() {
         "expected 1 value columns",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Named-feature API (schema 5, sibling named.rs pattern)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn named_feature_api_resolves_pairs_and_absent_names() {
+    let mut value = envelope("decision_tree", 2);
+    value["task"] = json!("classification");
+    value["feature_names"] = json!(["age", "income"]);
+    value["classes"] = json!([0, 1]);
+    // Root splits feature 1 ("income") at 100.0.
+    value["tree"] = split_tree(1, 100.0, false, vec![0.8, 0.2], vec![0.1, 0.9]);
+    let model = parse(&value);
+    assert_eq!(model.feature_names(), ["age", "income"]);
+    let predictor = Predictor::new(&model);
+
+    // Pairs may arrive in any order.
+    let left = predictor
+        .predict_proba_one_named(&[("income", 100.0), ("age", 5.0)])
+        .unwrap();
+    assert_eq!(left, vec![0.8, 0.2]);
+    let right = predictor
+        .predict_proba_one_named(&[("age", 5.0), ("income", 200.0)])
+        .unwrap();
+    assert_eq!(right, vec![0.1, 0.9]);
+    assert_eq!(
+        predictor
+            .predict_one_named(&[("income", 100.0), ("age", 5.0)])
+            .unwrap(),
+        0.0
+    );
+    assert_eq!(
+        predictor
+            .predict_one_named(&[("age", 5.0), ("income", 200.0)])
+            .unwrap(),
+        1.0
+    );
+    assert_eq!(
+        predictor
+            .predict_one_label_named(&[("income", 200.0), ("age", 5.0)])
+            .unwrap()
+            .to_string(),
+        "1"
+    );
+
+    // Absent names become NaN: same result as the positional row with NaN in
+    // that slot (this tree routes NaN right since missing_go_to_left=false).
+    let absent = predictor.predict_proba_one_named(&[("age", 5.0)]).unwrap();
+    assert_eq!(
+        absent,
+        predictor.predict_proba_one(&[5.0, f64::NAN]).unwrap()
+    );
+    assert_eq!(absent, vec![0.1, 0.9]);
+    assert_eq!(
+        predictor.predict_proba_one_named(&[]).unwrap(),
+        predictor.predict_proba_one(&[f64::NAN, f64::NAN]).unwrap()
+    );
+
+    // Unknown / duplicate names are InvalidInput.
+    expect_invalid_input(
+        predictor.predict_one_named(&[("height", 1.0)]),
+        "unknown feature name",
+    );
+    expect_invalid_input(
+        predictor.predict_one_named(&[("income", 1.0), ("income", 2.0)]),
+        "duplicate feature name",
+    );
+    expect_invalid_input(
+        predictor.predict_proba_one_named(&[("height", 1.0)]),
+        "unknown feature name",
+    );
+
+    // Models without feature names reject named prediction.
+    let unnamed = parse(&dt_cls_json());
+    let unnamed_predictor = Predictor::new(&unnamed);
+    expect_invalid_input(
+        unnamed_predictor.predict_one_named(&[("age", 1.0)]),
+        "feature_names",
+    );
+    expect_invalid_input(
+        unnamed_predictor.predict_proba_one_named(&[]),
+        "feature_names",
+    );
+}
+
+#[test]
+fn named_api_delegates_to_decision_and_score_paths() {
+    // gradient_boosting_classifier: decision_function and predict_proba.
+    let mut value = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.25, 0.75],
+        vec![vec![split_tree(0, 0.5, false, vec![-1.0], vec![2.0])]],
+    );
+    value["feature_names"] = json!(["f0"]);
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+    assert_eq!(
+        predictor
+            .decision_function_one_named(&[("f0", 0.0)])
+            .unwrap(),
+        predictor.decision_function_one(&[0.0]).unwrap()
+    );
+    assert_eq!(
+        predictor.predict_proba_one_named(&[("f0", 2.0)]).unwrap(),
+        predictor.predict_proba_one(&[2.0]).unwrap()
+    );
+    assert_eq!(
+        predictor.predict_one_named(&[("f0", 2.0)]).unwrap(),
+        predictor.predict_one(&[2.0]).unwrap()
+    );
+    assert_eq!(
+        predictor.predict_one_label_named(&[("f0", 2.0)]).unwrap(),
+        ClassLabel::Number(serde_json::Number::from(1))
+    );
+    // GBC rejects missing values, so an absent feature (-> NaN) is rejected
+    // by the delegated positional call.
+    expect_invalid_input(
+        predictor.decision_function_one_named(&[]),
+        "does not accept missing values",
+    );
+
+    // isolation_forest: score_samples named (inf accepted).
+    let mut iso = iso_model(
+        2,
+        vec![iso_split_tree(0, 0.0, false, 1.0, 2.0)],
+        json!(null),
+        2.0,
+        0.5,
+    );
+    iso["feature_names"] = json!(["a", "b"]);
+    let iso_parsed = parse(&iso);
+    let iso_predictor = Predictor::new(&iso_parsed);
+    assert_eq!(
+        iso_predictor
+            .score_samples_one_named(&[("b", 0.0), ("a", f64::INFINITY)])
+            .unwrap(),
+        iso_predictor
+            .score_samples_one(&[f64::INFINITY, 0.0])
+            .unwrap()
+    );
+    assert_eq!(
+        iso_predictor
+            .decision_function_one_named(&[("a", 0.0), ("b", 0.0)])
+            .unwrap(),
+        iso_predictor.decision_function_one(&[0.0, 0.0]).unwrap()
+    );
+}

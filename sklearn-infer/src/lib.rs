@@ -17,6 +17,23 @@
 //! * `adaboost_regressor` - weighted median.
 //! * `isolation_forest` - `score_samples`, `decision_function`, `predict`.
 //!
+//! # API
+//!
+//! * [`Model::from_json`] / [`Model::from_file`] parse and validate a model.
+//!   Structural refusals and unsupported estimators (HistGradientBoosting*,
+//!   Bagging/Stacking/Voting wrappers, unknown kinds) are
+//!   [`Error::InvalidModel`] with actionable guidance.
+//! * [`Predictor`] exposes `predict_one` / `predict_batch` /
+//!   `predict_batch_into` plus `predict_one_label`, `predict_proba_*`,
+//!   `decision_function_*` and `score_samples_*` as applicable to the kind.
+//!   The `*_into` variants write into caller-provided flat buffers without
+//!   allocating on the hot path.
+//! * Models with `feature_names` also accept `(name, value)` pairs through
+//!   the `*_named` methods (unknown name -> [`Error::InvalidInput`], absent
+//!   name -> `NaN`).
+//! * The optional `parallel` cargo feature (OFF by default) evaluates batch
+//!   rows with rayon, bit-identical to the sequential path.
+//!
 //! # Float fidelity and tree semantics
 //!
 //! Evaluation follows sections 4.1-4.10 of the schema exactly:
@@ -80,6 +97,7 @@ mod tests;
 
 pub mod error;
 pub mod model;
+mod named;
 pub mod predict;
 
 pub use error::{Error, Result};
