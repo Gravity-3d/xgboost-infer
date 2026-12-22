@@ -1,0 +1,656 @@
+[
+  {
+    "case": "dt_cls",
+    "sklearn_version": "1.7.2",
+    "kind": "decision_tree",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 3,
+    "rows": 60,
+    "num_trees": 1,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "dt_names",
+    "sklearn_version": "1.7.2",
+    "kind": "decision_tree",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 3,
+    "rows": 24,
+    "num_trees": 1,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": null,
+    "note": "DataFrame fit: feature_names non-null in model.json"
+  },
+  {
+    "case": "dt_reg",
+    "sklearn_version": "1.7.2",
+    "kind": "decision_tree",
+    "task": "regression",
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 60,
+    "num_trees": 1,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict"
+    ],
+    "columns": [
+      "predict"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "rf_cls",
+    "sklearn_version": "1.7.2",
+    "kind": "random_forest",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 3,
+    "rows": 120,
+    "num_trees": 6,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "rf_reg",
+    "sklearn_version": "1.7.2",
+    "kind": "random_forest",
+    "task": "regression",
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 6,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict"
+    ],
+    "columns": [
+      "predict"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "et_cls",
+    "sklearn_version": "1.7.2",
+    "kind": "extra_trees",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 3,
+    "rows": 48,
+    "num_trees": 6,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "et_reg",
+    "sklearn_version": "1.7.2",
+    "kind": "extra_trees",
+    "task": "regression",
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 6,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict"
+    ],
+    "columns": [
+      "predict"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "gbc_bin",
+    "sklearn_version": "1.7.2",
+    "kind": "gradient_boosting_classifier",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 2,
+    "rows": 138,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "decision_function",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "decision_0",
+      "proba_0",
+      "proba_1"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "gbc_multi",
+    "sklearn_version": "1.7.2",
+    "kind": "gradient_boosting_classifier",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 3,
+    "rows": 48,
+    "num_trees": 18,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "decision_function",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "decision_0",
+      "decision_1",
+      "decision_2",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "gbc_exp",
+    "sklearn_version": "1.7.2",
+    "kind": "gradient_boosting_classifier",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 2,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "decision_function",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "decision_0",
+      "proba_0",
+      "proba_1"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "gbr_squared",
+    "sklearn_version": "1.7.2",
+    "kind": "gradient_boosting_regressor",
+    "task": "regression",
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict"
+    ],
+    "columns": [
+      "predict"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "gbr_absolute",
+    "sklearn_version": "1.7.2",
+    "kind": "gradient_boosting_regressor",
+    "task": "regression",
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict"
+    ],
+    "columns": [
+      "predict"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "gbr_huber",
+    "sklearn_version": "1.7.2",
+    "kind": "gradient_boosting_regressor",
+    "task": "regression",
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict"
+    ],
+    "columns": [
+      "predict"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "gbr_quantile",
+    "sklearn_version": "1.7.2",
+    "kind": "gradient_boosting_regressor",
+    "task": "regression",
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict"
+    ],
+    "columns": [
+      "predict"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "ada_bin",
+    "sklearn_version": "1.7.2",
+    "kind": "adaboost_classifier",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 2,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "decision_function",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "decision_0",
+      "proba_0",
+      "proba_1"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "ada_multi",
+    "sklearn_version": "1.7.2",
+    "kind": "adaboost_classifier",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 3,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "decision_function",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "decision_0",
+      "decision_1",
+      "decision_2",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "ada_reg",
+    "sklearn_version": "1.7.2",
+    "kind": "adaboost_regressor",
+    "task": "regression",
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict"
+    ],
+    "columns": [
+      "predict"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "ada_earlystop",
+    "sklearn_version": "1.7.2",
+    "kind": "adaboost_classifier",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 2,
+    "rows": 48,
+    "num_trees": 1,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "decision_function",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "decision_0",
+      "proba_0",
+      "proba_1"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "iso_default",
+    "sklearn_version": "1.7.2",
+    "kind": "isolation_forest",
+    "task": null,
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "score_samples",
+      "decision_function"
+    ],
+    "columns": [
+      "predict",
+      "score",
+      "decision"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "iso_remap",
+    "sklearn_version": "1.7.2",
+    "kind": "isolation_forest",
+    "task": null,
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "score_samples",
+      "decision_function"
+    ],
+    "columns": [
+      "predict",
+      "score",
+      "decision"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "iso_remap_int",
+    "sklearn_version": "1.7.2",
+    "kind": "isolation_forest",
+    "task": null,
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "score_samples",
+      "decision_function"
+    ],
+    "columns": [
+      "predict",
+      "score",
+      "decision"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "iso_contam",
+    "sklearn_version": "1.7.2",
+    "kind": "isolation_forest",
+    "task": null,
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 48,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "score_samples",
+      "decision_function"
+    ],
+    "columns": [
+      "predict",
+      "score",
+      "decision"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "iso_nan",
+    "sklearn_version": "1.7.2",
+    "kind": "isolation_forest",
+    "task": null,
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 16,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "score_samples",
+      "decision_function"
+    ],
+    "columns": [
+      "predict",
+      "score",
+      "decision"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "iso_inf",
+    "sklearn_version": "1.7.2",
+    "kind": "isolation_forest",
+    "task": null,
+    "num_features": 4,
+    "num_classes": 1,
+    "rows": 10,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "score_samples",
+      "decision_function"
+    ],
+    "columns": [
+      "predict",
+      "score",
+      "decision"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "dt_cls_nan",
+    "sklearn_version": "1.7.2",
+    "kind": "decision_tree",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 3,
+    "rows": 32,
+    "num_trees": 1,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "dt_deep",
+    "sklearn_version": "1.7.2",
+    "kind": "decision_tree",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 8,
+    "rows": 60,
+    "num_trees": 1,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "proba_0",
+      "proba_1",
+      "proba_2",
+      "proba_3",
+      "proba_4",
+      "proba_5",
+      "proba_6",
+      "proba_7"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "rf_wide",
+    "sklearn_version": "1.7.2",
+    "kind": "random_forest",
+    "task": "classification",
+    "num_features": 24,
+    "num_classes": 3,
+    "rows": 56,
+    "num_trees": 6,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": null
+  },
+  {
+    "case": "dt_inf",
+    "sklearn_version": "1.7.2",
+    "kind": "decision_tree",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 3,
+    "rows": 2,
+    "num_trees": 1,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "proba_0",
+      "proba_1",
+      "proba_2"
+    ],
+    "expect_error": {
+      "error": "InvalidInput"
+    }
+  },
+  {
+    "case": "gbc_nan",
+    "sklearn_version": "1.7.2",
+    "kind": "gradient_boosting_classifier",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 2,
+    "rows": 2,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "decision_function",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "decision_0",
+      "proba_0",
+      "proba_1"
+    ],
+    "expect_error": {
+      "error": "InvalidInput"
+    }
+  },
+  {
+    "case": "ada_nan",
+    "sklearn_version": "1.7.2",
+    "kind": "adaboost_classifier",
+    "task": "classification",
+    "num_features": 4,
+    "num_classes": 2,
+    "rows": 2,
+    "num_trees": 8,
+    "tolerance": 1e-06,
+    "checks": [
+      "predict",
+      "decision_function",
+      "predict_proba"
+    ],
+    "columns": [
+      "predict",
+      "decision_0",
+      "proba_0",
+      "proba_1"
+    ],
+    "expect_error": {
+      "error": "InvalidInput"
+    }
+  }
+]

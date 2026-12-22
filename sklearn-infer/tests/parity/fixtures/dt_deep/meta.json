@@ -1,0 +1,27 @@
+{
+  "case": "dt_deep",
+  "sklearn_version": "1.7.2",
+  "kind": "decision_tree",
+  "task": "classification",
+  "num_features": 4,
+  "num_classes": 8,
+  "rows": 60,
+  "num_trees": 1,
+  "tolerance": 1e-06,
+  "checks": [
+    "predict",
+    "predict_proba"
+  ],
+  "columns": [
+    "predict",
+    "proba_0",
+    "proba_1",
+    "proba_2",
+    "proba_3",
+    "proba_4",
+    "proba_5",
+    "proba_6",
+    "proba_7"
+  ],
+  "expect_error": null
+}
