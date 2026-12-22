@@ -19,6 +19,8 @@
 //! ```
 
 pub mod error;
+/// C ABI for loading models and running inference from foreign code.
+pub mod ffi;
 pub mod model;
 pub mod predict;
 mod tree;
