@@ -1,0 +1,10 @@
+{
+  "case": "binary",
+  "catboost_version": "1.2.10",
+  "objective": "Logloss",
+  "num_features": 3,
+  "num_classes": 1,
+  "rows": 32,
+  "num_trees": 10,
+  "tolerance": 1e-06
+}
