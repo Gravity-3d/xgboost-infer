@@ -157,16 +157,26 @@ the `gblinear` booster, other objectives. Training is not planned.
 ## The infer family
 
 This repository is a small Cargo workspace covering the big-three GBDT
-libraries with one pure-Rust, inference-only API shape:
+libraries plus scikit-learn tree ensembles with one pure-Rust,
+inference-only API shape (each crate consumes its own dump/export
+format; `sklearn-infer` uses its pinned exporter schema
+`sklearn-infer/1`, not a scikit-learn native dump):
 
 * `xgboost-infer` (this crate) - XGBoost `save_model` JSON and UBJSON dumps.
 * [`lightgbm-infer`](lightgbm-infer) - LightGBM text dumps (`.txt`), zero
   runtime dependencies, the same API shape.
 * [`catboost-infer`](catboost-infer) - CatBoost JSON export dumps (oblivious
   trees), the same API shape.
+* [`sklearn-infer`](sklearn-infer) - scikit-learn tree ensembles
+  (DecisionTree, RandomForest, ExtraTrees, IsolationForest, gradient
+  boosting and AdaBoost) via the custom `export_model.py` JSON exporter
+  (schema `sklearn-infer/1`); HistGradientBoosting is refused by design
+  (no pinnable exact dump contract). Inference-only, like its siblings.
 
-All three crates share the same API surface, including the zero-allocation
-*_into APIs and the optional parallel feature.
+The three GBDT crates share the same API surface, including the
+zero-allocation *_into APIs and the optional parallel feature;
+`sklearn-infer` mirrors that shape (`predict_one`/`predict_batch`/
+`*_into`, `decision_function`, named-feature prediction) for its kinds.
 
 ## Regenerating parity fixtures
 
