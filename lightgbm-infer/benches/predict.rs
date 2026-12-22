@@ -113,4 +113,73 @@ fn bench_predict(c: &mut Criterion) {
 }
 
 criterion_group!(benches, bench_predict);
-criterion_main!(benches);
+
+// ---------------------------------------------------------------------------
+// Batch-scaling benches (additive): `predict_batch_into` with a flat
+// caller-provided buffer on the largest fixture (`multiclass`), with fixture
+// rows cycled to 1/10/100/1000/10000 rows so tree paths keep varying. A twin
+// group runs the same sizes when the crate is built with
+// `--features parallel` (rayon); with default features it is a no-op so the
+// default session only measures sequential code. The scaling groups use a
+// shorter warm-up/measurement (1 s / 2 s) than the benches above so the
+// 5 sizes x 2 groups stay affordable.
+// ---------------------------------------------------------------------------
+
+const SCALE_ROWS: [usize; 5] = [1, 10, 100, 1000, 10000];
+
+fn cycled_rows(fixture: &[Vec<f64>], n: usize) -> Vec<&[f64]> {
+    (0..n)
+        .map(|i| fixture[i % fixture.len()].as_slice())
+        .collect()
+}
+
+fn bench_scale_group(c: &mut Criterion, group_id: &str, case: &str) {
+    let dir = fixture_dir().join(case);
+    let model = Model::from_file(dir.join("model.txt"))
+        .unwrap_or_else(|e| panic!("case {case}: load model: {e}"));
+    let fixture = read_csv(&dir.join("X.csv"));
+    assert!(!fixture.is_empty(), "case {case}: no fixture rows");
+    let predictor = Predictor::new(&model);
+    // One output value per row for regression/binary, `num_class` for
+    // multiclass (mirrors `predict_batch`).
+    let output_len = model.num_classes().max(1);
+
+    let mut group = c.benchmark_group(group_id);
+    for &n in &SCALE_ROWS {
+        let rows = cycled_rows(&fixture, n);
+        let mut out = vec![0.0; n * output_len];
+        group.throughput(Throughput::Elements(n as u64));
+        group.bench_function(format!("rows_{n}"), |b| {
+            b.iter(|| {
+                let written = predictor
+                    .predict_batch_into(black_box(&rows), black_box(out.as_mut_slice()))
+                    .expect("flat batch predict");
+                black_box(written)
+            })
+        });
+    }
+    group.finish();
+}
+
+fn bench_scale(c: &mut Criterion) {
+    bench_scale_group(c, "lightgbm_scale", "multiclass");
+}
+
+/// Twin of [`bench_scale`] for the `parallel` (rayon) build; measured in the
+/// separate `cargo bench --features parallel` session.
+#[cfg(feature = "parallel")]
+fn bench_scale_par(c: &mut Criterion) {
+    bench_scale_group(c, "lightgbm_scale_par", "multiclass");
+}
+
+#[cfg(not(feature = "parallel"))]
+fn bench_scale_par(_c: &mut Criterion) {}
+
+criterion_group! {
+    name = scale_benches;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2));
+    targets = bench_scale, bench_scale_par
+}
+criterion_main!(benches, scale_benches);

@@ -10,6 +10,9 @@ homepage = "https://github.com/Gravity-3d/xgboost-infer"
 documentation = "https://docs.rs/xgboost-infer"
 keywords = ["xgboost", "inference", "gradient-boosting", "machine-learning", "gbdt"]
 categories = ["algorithms", "science"]
+# Keep measurement scratch (python baseline script, standalone FFI bench crate)
+# out of the published package file set; no other file-set change.
+exclude = ["bench-ffi", "scripts"]
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
@@ -35,3 +38,6 @@ codegen-units = 1
 
 [workspace]
 members = ["lightgbm-infer", "catboost-infer"]
+# bench-ffi is a standalone FFI-measurement crate (own lockfile); excluded so
+# workspace-wide cargo commands ignore it.
+exclude = ["bench-ffi"]
