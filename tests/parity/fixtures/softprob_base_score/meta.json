@@ -2,6 +2,7 @@
   "case": "softprob_base_score",
   "xgboost_version": "3.2.0",
   "objective": "multi:softprob",
+  "booster": "gbtree",
   "num_features": 5,
   "num_classes": 3,
   "base_score": "[3E-1,3E-1,3E-1]",
@@ -9,5 +10,7 @@
   "num_trees": 18,
   "split_nodes_with_default_left": 0,
   "total_split_nodes": 107,
+  "has_categorical": false,
+  "ubj": true,
   "tolerance": 1e-06
 }

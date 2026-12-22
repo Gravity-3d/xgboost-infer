@@ -2,6 +2,7 @@
   "case": "binary_named_features",
   "xgboost_version": "3.2.0",
   "objective": "binary:logistic",
+  "booster": "gbtree",
   "num_features": 5,
   "num_classes": 0,
   "base_score": "[4.6E-1]",
@@ -9,5 +10,7 @@
   "num_trees": 6,
   "split_nodes_with_default_left": 0,
   "total_split_nodes": 28,
+  "has_categorical": false,
+  "ubj": true,
   "tolerance": 1e-06
 }

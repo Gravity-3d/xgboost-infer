@@ -2,15 +2,16 @@
 
 Trains tiny XGBoost models with fixed seeds and commits, per case:
   model.json    - booster.save_model JSON (the crate input format)
+  model.ubj     - booster.save_model UBJSON (binary twin of model.json)
   X.csv         - prediction rows (comma separated, "nan" for missing)
   expected.csv  - booster.predict output of the RELOADED model (full precision)
-  meta.json     - objective, num_features, num_classes, base_score, stats
+  meta.json     - objective, shapes, base_score, stats
 
-Includes adversarial probe rows: features exactly equal to f32 thresholds,
-values straddling f32/f64 threshold representations, and NaN patterns.
-
-A pure-python reimplementation of the prediction pipeline (the "hand oracle")
-verifies every generated row against libxgboost before committing.
+Covers: reg/binary/softprob objectives, explicit base_score, NaN-trained models,
+named features, dart booster (weight_drop), rf (num_parallel_tree), and
+categorical splits (enable_categorical). A pure-python reimplementation of the
+prediction pipeline (the "hand oracle") verifies every generated row against
+libxgboost before committing.
 
 Usage:
   python gen_fixtures.py --cases reg_d3,binary_d4 --out tests/parity/fixtures
@@ -22,6 +23,7 @@ import os
 import sys
 
 import numpy as np
+import pandas as pd
 import xgboost as xgb
 
 # ---------------- hand oracle (mirrors the frozen Rust contract) ----------------
@@ -29,13 +31,32 @@ import xgboost as xgb
 def q32(v):
     return float(np.float32(v))
 
+def tree_cat_lists(tree):
+    """Map node_id -> category code list for categorical split nodes."""
+    out = {}
+    nodes = tree.get("categories_nodes") or []
+    segs = tree.get("categories_segments") or []
+    sizes = tree.get("categories_sizes") or []
+    cats = tree.get("categories") or []
+    for i, node in enumerate(nodes):
+        lo = segs[i]
+        out[node] = cats[lo:lo + sizes[i]]
+    return out
+
 def walk_tree(tree, feats):
+    cat_lists = tree_cat_lists(tree)
     i = 0
     while tree["left_children"][i] != -1 or tree["right_children"][i] != -1:
         f = tree["split_indices"][i]
         raw = feats[f]
         thr = q32(tree["split_conditions"][i])
-        if math.isnan(raw):
+        if tree.get("split_type", [0] * len(tree["left_children"]))[i] != 0:
+            # categorical split: code in list -> RIGHT, else LEFT; NaN -> default_left
+            if math.isnan(raw):
+                go_left = bool(tree["default_left"][i])
+            else:
+                go_left = int(raw) not in cat_lists.get(i, [])
+        elif math.isnan(raw):
             go_left = bool(tree["default_left"][i])
         else:
             go_left = q32(raw) < thr
@@ -48,10 +69,18 @@ def sigmoid(x):
 def logit(p):
     return math.log(p / (1.0 - p))
 
+def booster_parts(model_json):
+    """Return (booster_name, gradient_booster_model_dict, weight_drop_or_None)."""
+    gb = model_json["learner"]["gradient_booster"]
+    name = gb["name"]
+    if name == "dart":
+        return name, gb["gbtree"]["model"], gb.get("weight_drop")
+    return name, gb["model"], None
+
 def predict_hand(model_json, feats):
     lmp = model_json["learner"]["learner_model_param"]
     obj = model_json["learner"]["objective"]["name"]
-    gbm = model_json["learner"]["gradient_booster"]["model"]
+    name, gbm, weight_drop = booster_parts(model_json)
     trees = gbm["trees"]
     ti = gbm.get("tree_info", [0] * len(trees))
     bs = [float(x) for x in lmp["base_score"].strip("[]").split(",")]
@@ -66,10 +95,14 @@ def predict_hand(model_json, feats):
         tot = sum(ex)
         return [e / tot for e in ex]
     b = bs[0]
-    s = sum(walk_tree(t, feats) for t in trees)
+    if name == "dart":
+        wd = weight_drop or [1.0] * len(trees)
+        s = sum(w * walk_tree(t, feats) for w, t in zip(wd, trees))
+    else:
+        s = sum(walk_tree(t, feats) for t in trees)
     if obj == "binary:logistic":
         return [sigmoid(logit(b) + s)]
-    return [b + s]  # reg:squarederror: identity
+    return [b + s]  # reg:squarederror
 
 # ---------------- csv helpers ----------------
 
@@ -92,9 +125,17 @@ def train_case(case, rng):
     params = dict(case["params"])
     n_train, n_features = case["n_train"], case["n_features"]
     feature_names = case.get("feature_names")
+    cat_spec = case.get("categorical")
     X_clean = rng.normal(size=(n_train, n_features)).astype(np.float64)
     obj = params["objective"]
-    if obj == "reg:squarederror":
+    if cat_spec:
+        idx, n_cats = cat_spec["index"], cat_spec["n_cats"]
+        codes = rng.integers(0, n_cats, size=n_train)
+        X_clean[:, idx] = codes.astype(np.float64)
+        base = np.nan_to_num(X_clean[:, 0]) * 1.5 - np.nan_to_num(X_clean[:, 1])
+        y = (base + 2.0 * np.isin(codes, cat_spec["positive"]).astype(float)
+             + rng.normal(scale=0.2, size=n_train) > 1.0).astype(np.float64)
+    elif obj == "reg:squarederror":
         y = (rng.normal(size=n_train) + X_clean[:, 0] * 2.0 - X_clean[:, 1]).astype(np.float64)
     elif obj == "binary:logistic":
         z = X_clean[:, 0] * 1.5 - X_clean[:, 2] + rng.normal(scale=0.3, size=n_train)
@@ -105,23 +146,43 @@ def train_case(case, rng):
         z += rng.normal(scale=0.2, size=z.shape)
         y = np.argmax(z, axis=1).astype(np.float64)
     X = X_clean
-    if case.get("train_nan_frac", 0.0):
+    if case.get("train_nan_frac", 0.0) and not cat_spec:
         X = X_clean.copy()
         X[rng.random(size=X.shape) < case["train_nan_frac"]] = np.nan
-    kwargs = {"label": y, "missing": np.nan}
-    if feature_names:
-        kwargs["feature_names"] = feature_names
-    dtrain = xgb.DMatrix(X, **kwargs)
+    if cat_spec:
+        df = pd.DataFrame(X, columns=[f"f{i}" for i in range(n_features)])
+        df.iloc[:, cat_spec["index"]] = pd.Categorical(
+            X_clean[:, cat_spec["index"]].astype(int), categories=list(range(cat_spec["n_cats"])))
+        dtrain = xgb.DMatrix(df, label=y, enable_categorical=True)
+    else:
+        kwargs = {"label": y, "missing": np.nan}
+        if feature_names:
+            kwargs["feature_names"] = feature_names
+        dtrain = xgb.DMatrix(X, **kwargs)
     return xgb.train(params, dtrain, num_boost_round=case["rounds"])
 
-def probe_rows(model_json, n_features, rng, base_rows):
-    """Adversarial rows pinning: exact f32 thresholds, f32/f64 straddle, NaN routing."""
+def probe_rows(model_json, n_features, rng, base_rows, case=None):
+    """Adversarial rows: exact f32 thresholds, f32/f64 straddle, NaN, cat codes."""
     rows = []
-    trees = model_json["learner"]["gradient_booster"]["model"]["trees"]
+    if case is not None and case.get("categorical"):
+        spec = case["categorical"]
+        idx, n_cats = spec["index"], spec["n_cats"]
+        for base in base_rows[:2]:
+            for code in list(range(n_cats)) + [n_cats + 2, n_cats + 7, None]:
+                r = list(base)
+                r[idx] = float("nan") if code is None else float(code)
+                rows.append(r)
+            r = list(base)
+            r[0] = float("nan")
+            rows.append(r)
+        return rows[:24]
+    trees = booster_parts(model_json)[1]["trees"]
     seen = set()
     for t in trees:
         for i in range(len(t["split_indices"])):
             if t["left_children"][i] == -1 and t["right_children"][i] == -1:
+                continue
+            if t.get("split_type", [0])[i] != 0:
                 continue
             f = t["split_indices"][i]
             if f >= n_features or f in seen:
@@ -148,23 +209,35 @@ def generate_case(out_dir, case, rng):
     os.makedirs(out_dir, exist_ok=True)
     model_path = os.path.join(out_dir, "model.json")
     booster.save_model(model_path)
+    booster.save_model(os.path.join(out_dir, "model.ubj"))
     with open(model_path) as f:
         model_json = json.load(f)
 
-    # ground truth = the reloaded model (the JSON file is the contract)
     reloaded = xgb.Booster()
     reloaded.load_model(model_path)
 
     n_features = case["n_features"]
     clean = rng.normal(size=(case["n_rows"], n_features))
     clean[rng.random(size=clean.shape) < 0.12] = np.nan
+    if case.get("categorical"):
+        idx, n_cats = case["categorical"]["index"], case["categorical"]["n_cats"]
+        codes = rng.integers(0, n_cats, size=case["n_rows"]).astype(np.float64)
+        clean[:, idx] = codes  # categorical columns carry valid integer codes only
     rows = [list(r) for r in clean]
-    rows += probe_rows(model_json, n_features, rng, [list(r) for r in clean[:3]])
+    rows += probe_rows(model_json, n_features, rng, [list(r) for r in clean[:3]], case)
 
     X = np.asarray(rows, dtype=np.float64)
-    pd_kwargs = {"missing": np.nan}
-    if case.get("feature_names"):
-        pd_kwargs["feature_names"] = case["feature_names"]
+    if case.get("categorical"):
+        spec = case["categorical"]
+        fnames = [f"f{i}" for i in range(n_features)]
+        ftypes = ["float"] * n_features
+        ftypes[spec["index"]] = "c"
+        pd_kwargs = {"feature_names": fnames, "feature_types": ftypes,
+                     "enable_categorical": True}
+    elif case.get("feature_names"):
+        pd_kwargs = {"feature_names": case["feature_names"]}
+    else:
+        pd_kwargs = {"missing": np.nan}
     preds = reloaded.predict(xgb.DMatrix(X, **pd_kwargs))
     preds2 = np.asarray(preds, dtype=np.float64)
     if preds2.ndim == 1:
@@ -172,10 +245,9 @@ def generate_case(out_dir, case, rng):
     else:
         expected = [[float(v) for v in row] for row in preds2]
 
-    # hand-oracle verification of EVERY row (validates the frozen contract)
     lmp = model_json["learner"]["learner_model_param"]
-    gbm = model_json["learner"]["gradient_booster"]["model"]
-    dl_count = sum(1 for t in gbm["trees"] for v in t["default_left"] if v)
+    gbm = booster_parts(model_json)[1]
+    dl_count = sum(1 for t in gbm["trees"] for v in (t.get("default_left") or []) if v)
     n_splits = sum(1 for t in gbm["trees"]
                    for i in range(len(t["left_children"]))
                    if not (t["left_children"][i] == -1 and t["right_children"][i] == -1))
@@ -190,10 +262,12 @@ def generate_case(out_dir, case, rng):
 
     write_csv(os.path.join(out_dir, "X.csv"), rows)
     write_csv(os.path.join(out_dir, "expected.csv"), expected)
+    bname = model_json["learner"]["gradient_booster"]["name"]
     meta = {
         "case": case["name"],
         "xgboost_version": xgb.__version__,
         "objective": case["params"]["objective"],
+        "booster": bname,
         "num_features": n_features,
         "num_classes": int(lmp.get("num_class", "0")),
         "base_score": lmp["base_score"],
@@ -201,6 +275,8 @@ def generate_case(out_dir, case, rng):
         "num_trees": len(gbm["trees"]),
         "split_nodes_with_default_left": dl_count,
         "total_split_nodes": n_splits,
+        "has_categorical": bool(case.get("categorical")),
+        "ubj": True,
         "tolerance": 1e-6,
     }
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
@@ -229,13 +305,22 @@ CASES = [
     dict(name="binary_named_features", params=dict(objective="binary:logistic", max_depth=3, eta=0.3),
          n_features=5, n_train=100, n_rows=12, rounds=6,
          feature_names=["age", "income", "score", "tenure", "balance"]),
+    dict(name="binary_dart", params=dict(objective="binary:logistic", booster="dart",
+                                         max_depth=3, eta=0.3, rate_drop=0.25, skip_drop=0.5),
+         n_features=6, n_train=140, n_rows=16, rounds=8),
+    dict(name="binary_rf", params=dict(objective="binary:logistic", max_depth=3, eta=0.5,
+                                       num_parallel_tree=4, subsample=0.6, colsample_bynode=0.8),
+         n_features=6, n_train=140, n_rows=16, rounds=3),
+    dict(name="binary_categorical", params=dict(objective="binary:logistic", max_depth=3, eta=0.4),
+         n_features=4, n_train=200, n_rows=14, rounds=5,
+         categorical=dict(index=3, n_cats=5, positive=[1, 3])),
 ]
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="tests/parity/fixtures")
     ap.add_argument("--cases", default="", help="comma-separated case names (default: all)")
-    ap.add_argument("--tag", default="", help="suffix case names (cross-version matrix, e.g. _xgboost17)")
+    ap.add_argument("--tag", default="", help="suffix case names (cross-version matrix)")
     ap.add_argument("--manifest", default="overwrite", choices=["overwrite", "append"])
     args = ap.parse_args()
     wanted = [c.strip() for c in args.cases.split(",") if c.strip()]

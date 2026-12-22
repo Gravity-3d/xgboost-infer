@@ -1,0 +1,68 @@
+[
+  {
+    "case": "reg",
+    "lightgbm_version": "4.7.0",
+    "objective": "regression",
+    "num_features": 5,
+    "num_classes": 1,
+    "rows": 32,
+    "num_trees": 10,
+    "best_iteration": null,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "reg_missing",
+    "lightgbm_version": "4.7.0",
+    "objective": "regression",
+    "num_features": 5,
+    "num_classes": 1,
+    "rows": 38,
+    "num_trees": 8,
+    "best_iteration": null,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "binary",
+    "lightgbm_version": "4.7.0",
+    "objective": "binary",
+    "num_features": 5,
+    "num_classes": 1,
+    "rows": 32,
+    "num_trees": 10,
+    "best_iteration": null,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "multiclass",
+    "lightgbm_version": "4.7.0",
+    "objective": "multiclass",
+    "num_features": 5,
+    "num_classes": 3,
+    "rows": 40,
+    "num_trees": 15,
+    "best_iteration": null,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "categorical",
+    "lightgbm_version": "4.7.0",
+    "objective": "binary",
+    "num_features": 3,
+    "num_classes": 1,
+    "rows": 34,
+    "num_trees": 4,
+    "best_iteration": null,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "early_stop",
+    "lightgbm_version": "4.7.0",
+    "objective": "binary",
+    "num_features": 5,
+    "num_classes": 1,
+    "rows": 28,
+    "num_trees": 1,
+    "best_iteration": 1,
+    "tolerance": 1e-06
+  }
+]

@@ -1,0 +1,27 @@
+[package]
+name = "lightgbm-infer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust LightGBM inference: load LightGBM text model dumps and predict with identical results - no lib_lightgbm C++ dependency. Zero runtime dependencies."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Gravity-3d/xgboost-infer"
+homepage = "https://github.com/Gravity-3d/xgboost-infer"
+documentation = "https://docs.rs/lightgbm-infer"
+keywords = ["lightgbm", "inference", "gradient-boosting", "machine-learning", "gbdt"]
+categories = ["algorithms", "science"]
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+# NOTE: intentionally zero [dependencies] - the LightGBM text model format is
+# parsed by hand; this crate is dependency-free at runtime.
+
+[dev-dependencies]
+# Test-only: parses tests/parity/fixtures/*/meta.json. Not a runtime dependency.
+serde_json = "1"
+
+
+[profile.release]
+lto = true
+codegen-units = 1

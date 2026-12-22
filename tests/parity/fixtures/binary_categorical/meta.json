@@ -1,0 +1,16 @@
+{
+  "case": "binary_categorical",
+  "xgboost_version": "3.2.0",
+  "objective": "binary:logistic",
+  "booster": "gbtree",
+  "num_features": 4,
+  "num_classes": 0,
+  "base_score": "[4.75E-1]",
+  "rows": 32,
+  "num_trees": 5,
+  "split_nodes_with_default_left": 8,
+  "total_split_nodes": 30,
+  "has_categorical": true,
+  "ubj": true,
+  "tolerance": 1e-06
+}
