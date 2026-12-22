@@ -1,6 +1,6 @@
 //! Prediction engine for parsed sklearn-infer models.
 
-use crate::model::{ClassLabel, Payload, Tree};
+use crate::model::{ClassLabel, GbcLoss, Payload, Tree};
 use crate::{Error, Model, Result};
 
 /// Stack scratch capacity for per-class / per-tree buffers; larger models fall
@@ -273,6 +273,7 @@ impl<'m> Predictor<'m> {
                     Err(unsupported("predict_proba", self.model))
                 }
             }
+            Payload::GradientBoostingClassifier { .. } => Ok(self.model.classes.len()),
             Payload::IsolationForest { .. } => Err(unsupported("predict_proba", self.model)),
         }
     }
@@ -281,6 +282,10 @@ impl<'m> Predictor<'m> {
     /// one.
     fn decision_width(&self) -> Result<usize> {
         match &self.model.payload {
+            Payload::GradientBoostingClassifier { .. } => {
+                let classes = self.model.classes.len();
+                Ok(if classes == 2 { 1 } else { classes })
+            }
             Payload::IsolationForest { .. } => Ok(1),
             _ => Err(unsupported("decision_function", self.model)),
         }
@@ -414,6 +419,29 @@ impl<'m> Predictor<'m> {
                     None
                 }
             }
+            Payload::GradientBoostingClassifier {
+                learning_rate,
+                init_raw,
+                stages,
+                ..
+            } => {
+                let classes = self.model.classes.len();
+                let index = if classes == 2 {
+                    let raw = gbc_binary_raw(*learning_rate, init_raw, stages, row);
+                    if raw >= 0.0 {
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    let mut stack = [0.0f64; STACK_CLASSES];
+                    let mut heap = Vec::new();
+                    let raw = scratch(&mut stack, &mut heap, classes);
+                    gbc_multi_raw_into(*learning_rate, init_raw, stages, row, raw);
+                    argmax_first(raw)
+                };
+                Some(index)
+            }
             Payload::IsolationForest { .. } => None,
         }
     }
@@ -446,6 +474,18 @@ impl<'m> Predictor<'m> {
     /// Decision values for a validated row; `out.len() == decision_width()`.
     fn decision_into(&self, row: &[f64], out: &mut [f64]) {
         match &self.model.payload {
+            Payload::GradientBoostingClassifier {
+                learning_rate,
+                init_raw,
+                stages,
+                ..
+            } => {
+                if out.len() == 1 {
+                    out[0] = gbc_binary_raw(*learning_rate, init_raw, stages, row);
+                } else {
+                    gbc_multi_raw_into(*learning_rate, init_raw, stages, row, out);
+                }
+            }
             Payload::IsolationForest {
                 trees,
                 denominator,
@@ -467,6 +507,12 @@ impl<'m> Predictor<'m> {
             Payload::Forest { trees } if self.model.is_classifier() => {
                 forest_proba_into(trees, row, out)
             }
+            Payload::GradientBoostingClassifier {
+                loss,
+                learning_rate,
+                init_raw,
+                stages,
+            } => gbc_proba_into(*loss, *learning_rate, init_raw, stages, row, out),
             _ => unreachable!("proba_width checked that this kind produces probabilities"),
         }
     }
@@ -555,6 +601,88 @@ fn forest_predict(trees: &[Tree], row: &[f64]) -> f64 {
         sum += tree.scalar_leaf_value(leaf);
     }
     sum / trees.len() as f64
+}
+
+/// Schema 4.6 binary raw score: `init_raw + sum over stages (lr * leaf_mean)`
+/// (same accumulation for log_loss and exponential; the loss only changes the
+/// init raw and the output link).
+fn gbc_binary_raw(learning_rate: f64, init_raw: &[f64], stages: &[Vec<Tree>], row: &[f64]) -> f64 {
+    let mut raw = init_raw[0];
+    for stage in stages {
+        let tree = &stage[0];
+        let leaf = tree.leaf(row);
+        raw += learning_rate * tree.scalar_leaf_value(leaf);
+    }
+    raw
+}
+
+/// Schema 4.6 multiclass raw scores: `raw_k = init_raw_k + sum over stages
+/// (lr * leaf_mean_k)`, stage-major then class order.
+fn gbc_multi_raw_into(
+    learning_rate: f64,
+    init_raw: &[f64],
+    stages: &[Vec<Tree>],
+    row: &[f64],
+    out: &mut [f64],
+) {
+    out.copy_from_slice(init_raw);
+    for stage in stages {
+        for (class_index, tree) in stage.iter().enumerate() {
+            let leaf = tree.leaf(row);
+            out[class_index] += learning_rate * tree.scalar_leaf_value(leaf);
+        }
+    }
+}
+
+/// Schema 4.6 probabilities:
+/// * log_loss binary: `[1 - expit(raw), expit(raw)]`;
+/// * log_loss multiclass: max-shift softmax over raw;
+/// * exponential binary: `[1 - expit(2 * raw), expit(2 * raw)]`.
+fn gbc_proba_into(
+    loss: GbcLoss,
+    learning_rate: f64,
+    init_raw: &[f64],
+    stages: &[Vec<Tree>],
+    row: &[f64],
+    out: &mut [f64],
+) {
+    let k = out.len();
+    match loss {
+        GbcLoss::LogLoss if k == 2 => {
+            let raw = gbc_binary_raw(learning_rate, init_raw, stages, row);
+            let p1 = expit(raw);
+            out[0] = 1.0 - p1;
+            out[1] = p1;
+        }
+        GbcLoss::Exponential => {
+            let raw = gbc_binary_raw(learning_rate, init_raw, stages, row);
+            let p1 = expit(2.0 * raw);
+            out[0] = 1.0 - p1;
+            out[1] = p1;
+        }
+        GbcLoss::LogLoss => {
+            gbc_multi_raw_into(learning_rate, init_raw, stages, row, out);
+            softmax_into(out);
+        }
+    }
+}
+
+/// `expit(z) = 1 / (1 + exp(-z))`.
+#[inline]
+fn expit(z: f64) -> f64 {
+    1.0 / (1.0 + (-z).exp())
+}
+
+/// Max-shifted softmax over `values`, in place.
+fn softmax_into(values: &mut [f64]) {
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for value in values.iter_mut() {
+        *value = (*value - max).exp();
+    }
+    let sum: f64 = values.iter().sum();
+    for value in values.iter_mut() {
+        *value /= sum;
+    }
 }
 
 /// Schema 4.10: per estimator (in order) walk to a leaf and read

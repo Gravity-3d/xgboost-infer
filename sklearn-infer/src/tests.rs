@@ -1190,3 +1190,581 @@ fn decision_and_score_unsupported_on_non_isolation_kinds() {
     expect_invalid_input(predictor.decision_function_one(&[0.0]), "decision_function");
     expect_invalid_input(predictor.score_samples_one(&[0.0]), "score_samples");
 }
+
+// ---------------------------------------------------------------------------
+// gradient_boosting_classifier (schema 4.6)
+// ---------------------------------------------------------------------------
+
+fn gbc_model(
+    n_features: usize,
+    classes: Vec<i64>,
+    loss: &str,
+    learning_rate: f64,
+    init_prior: Vec<f64>,
+    stages: Vec<Vec<Value>>,
+) -> Value {
+    let mut model = envelope("gradient_boosting_classifier", n_features);
+    model["classes"] = json!(classes);
+    model["loss"] = json!(loss);
+    model["learning_rate"] = json!(learning_rate);
+    model["init_prior"] = json!(init_prior);
+    model["trees"] = json!(stages);
+    model
+}
+
+fn test_expit(z: f64) -> f64 {
+    1.0 / (1.0 + (-z).exp())
+}
+
+#[test]
+fn gradient_boosting_classifier_binary_log_loss() {
+    let value = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.25, 0.75],
+        vec![vec![split_tree(0, 0.5, false, vec![-1.0], vec![2.0])]],
+    );
+    let model = parse(&value);
+    assert_eq!(model.kind(), Kind::GradientBoostingClassifier);
+    assert_eq!(model.task(), Some(Task::Classification));
+    assert_eq!(model.loss(), Some("log_loss"));
+    assert_eq!(model.num_classes(), 2);
+    assert_eq!(model.num_trees(), 1);
+    let predictor = Predictor::new(&model);
+
+    // init_raw = logit(clip(0.75)) = ln(3); raw = init + lr * leaf_mean.
+    let init = (0.75f64 / 0.25f64).ln();
+    let raw_left = init + -0.1;
+    let raw_right = init + 0.1 * 2.0;
+
+    // Equality on the split threshold goes LEFT.
+    assert_eq!(
+        predictor.decision_function_one(&[0.5]).unwrap(),
+        vec![raw_left]
+    );
+    assert_eq!(
+        predictor.decision_function_one(&[0.0]).unwrap(),
+        vec![raw_left]
+    );
+    assert_eq!(
+        predictor.decision_function_one(&[2.0]).unwrap(),
+        vec![raw_right]
+    );
+
+    // Proba: [1 - expit(raw), expit(raw)].
+    let p_left = test_expit(raw_left);
+    assert_eq!(
+        predictor.predict_proba_one(&[0.0]).unwrap(),
+        vec![1.0 - p_left, p_left]
+    );
+    let p_right = test_expit(raw_right);
+    assert_eq!(
+        predictor.predict_proba_one(&[2.0]).unwrap(),
+        vec![1.0 - p_right, p_right]
+    );
+    assert!((p_left + (1.0 - p_left) - 1.0).abs() < 1e-12);
+
+    // Predict: raw >= 0 -> classes[1] else classes[0].
+    assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1.0);
+    assert_eq!(predictor.predict_one(&[2.0]).unwrap(), 1.0);
+    assert_eq!(
+        predictor.predict_one_label(&[0.0]).unwrap(),
+        ClassLabel::Number(serde_json::Number::from(1))
+    );
+
+    // Negative init prior (p1 = 0.1 -> ln(1/9)) pushes raw below zero.
+    let negative = parse(&gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.5,
+        vec![0.9, 0.1],
+        vec![vec![split_tree(0, 0.5, false, vec![-2.0], vec![1.0])]],
+    ));
+    let negative_predictor = Predictor::new(&negative);
+    let neg_init = (0.1f64 / 0.9f64).ln();
+    let neg_right_raw = neg_init + 0.5 * 1.0;
+    assert!(neg_right_raw < 0.0);
+    assert_eq!(
+        negative_predictor.decision_function_one(&[1.0]).unwrap(),
+        vec![neg_right_raw]
+    );
+    assert_eq!(negative_predictor.predict_one(&[1.0]).unwrap(), 0.0);
+    assert_eq!(
+        negative_predictor
+            .predict_one_label(&[1.0])
+            .unwrap()
+            .as_f64(),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn gradient_boosting_classifier_binary_clips_prior_to_f32_epsilon() {
+    const EPS: f64 = 1.1920928955078125e-07;
+    let value = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        1.0,
+        vec![1.0, 0.0],
+        vec![vec![leaf_tree(vec![0.0])]],
+    );
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+    let expected = (EPS / (1.0 - EPS)).ln();
+    assert_eq!(
+        predictor.decision_function_one(&[0.0]).unwrap(),
+        vec![expected]
+    );
+    assert!(expected < -15.0);
+
+    // Same clipping for exponential: 0.5 * logit(clip(p1)).
+    let value = gbc_model(
+        1,
+        vec![0, 1],
+        "exponential",
+        1.0,
+        vec![1.0, 0.0],
+        vec![vec![leaf_tree(vec![0.0])]],
+    );
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+    let expected = 0.5 * (EPS / (1.0 - EPS)).ln();
+    assert_eq!(
+        predictor.decision_function_one(&[0.0]).unwrap(),
+        vec![expected]
+    );
+}
+
+#[test]
+fn gradient_boosting_classifier_multiclass_log_loss() {
+    // 2 features, 3 classes, 2 stages (stage-major, K trees per stage).
+    let value = gbc_model(
+        2,
+        vec![0, 1, 2],
+        "log_loss",
+        0.5,
+        vec![0.2, 0.3, 0.5],
+        vec![
+            vec![
+                split_tree(0, 0.5, false, vec![1.0], vec![-1.0]),
+                leaf_tree(vec![0.5]),
+                split_tree(1, 0.0, false, vec![-0.5], vec![2.0]),
+            ],
+            vec![
+                leaf_tree(vec![0.25]),
+                split_tree(0, 0.5, false, vec![0.0], vec![1.5]),
+                leaf_tree(vec![-1.0]),
+            ],
+        ],
+    );
+    let model = parse(&value);
+    assert_eq!(model.loss(), Some("log_loss"));
+    assert_eq!(model.num_classes(), 3);
+    assert_eq!(model.num_trees(), 6);
+    let predictor = Predictor::new(&model);
+
+    // Row [0.0, 1.0].
+    let logs = [(0.2f64).ln(), (0.3f64).ln(), (0.5f64).ln()];
+    let mean = (logs[0] + logs[1] + logs[2]) / 3.0;
+    let mut raw = [logs[0] - mean, logs[1] - mean, logs[2] - mean];
+    // Stage 0: class0 left (1.0), class1 leaf (0.5), class2 right (2.0).
+    raw[0] += 0.5 * 1.0;
+    raw[1] += 0.5 * 0.5;
+    raw[2] += 0.5 * 2.0;
+    // Stage 1: class0 leaf (0.25), class1 left (0.0), class2 leaf (-1.0).
+    raw[0] += 0.5 * 0.25;
+    raw[1] += 0.5 * 0.0;
+    raw[2] += -0.5;
+
+    assert_eq!(
+        predictor.decision_function_one(&[0.0, 1.0]).unwrap(),
+        raw.to_vec()
+    );
+
+    let max = raw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let exps: Vec<f64> = raw.iter().map(|v| (v - max).exp()).collect();
+    let sum: f64 = exps.iter().sum();
+    let expected_proba: Vec<f64> = exps.iter().map(|e| e / sum).collect();
+    let proba = predictor.predict_proba_one(&[0.0, 1.0]).unwrap();
+    assert_eq!(proba, expected_proba);
+    assert!((proba.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+    // argmax-first over raw: class 2 is the largest raw score.
+    assert_eq!(argmax(&raw), 2);
+    assert_eq!(predictor.predict_one(&[0.0, 1.0]).unwrap(), 2.0);
+    assert_eq!(
+        predictor
+            .predict_one_label(&[0.0, 1.0])
+            .unwrap()
+            .to_string(),
+        "2"
+    );
+
+    // Row [1.0, 0.0]: class0 right (-1.0), class1 right (1.5) in stage 1,
+    // class2 left (-0.5).
+    let mut raw2 = [logs[0] - mean, logs[1] - mean, logs[2] - mean];
+    raw2[0] += -0.5;
+    raw2[1] += 0.5 * 0.5;
+    raw2[2] += 0.5 * -0.5;
+    raw2[0] += 0.5 * 0.25;
+    raw2[1] += 0.5 * 1.5;
+    raw2[2] += -0.5;
+    assert_eq!(
+        predictor.decision_function_one(&[1.0, 0.0]).unwrap(),
+        raw2.to_vec()
+    );
+    let best = argmax(&raw2);
+    let expected_label = [0.0, 1.0, 2.0][best];
+    assert_eq!(predictor.predict_one(&[1.0, 0.0]).unwrap(), expected_label);
+}
+
+#[test]
+fn gradient_boosting_classifier_exponential_binary() {
+    // init_prior [0.5, 0.5] -> init_raw = 0.5 * logit(0.5) = 0.0.
+    let value = gbc_model(
+        1,
+        vec![0, 1],
+        "exponential",
+        1.0,
+        vec![0.5, 0.5],
+        vec![vec![split_tree(0, 0.0, false, vec![-1.0], vec![2.0])]],
+    );
+    let model = parse(&value);
+    assert_eq!(model.loss(), Some("exponential"));
+    let predictor = Predictor::new(&model);
+
+    // Row [1.0] -> leaf 2.0 -> raw = 0.0 + 1.0 * 2.0 = 2.0.
+    assert_eq!(predictor.decision_function_one(&[1.0]).unwrap(), vec![2.0]);
+    let p_right = test_expit(2.0 * 2.0);
+    assert_eq!(
+        predictor.predict_proba_one(&[1.0]).unwrap(),
+        vec![1.0 - p_right, p_right]
+    );
+    assert_eq!(predictor.predict_one(&[1.0]).unwrap(), 1.0);
+
+    // Row [-1.0] -> leaf -1.0 -> raw = -1.0; proba uses expit(2 * raw).
+    assert_eq!(
+        predictor.decision_function_one(&[-1.0]).unwrap(),
+        vec![-1.0]
+    );
+    let p_left = test_expit(-2.0);
+    assert_eq!(
+        predictor.predict_proba_one(&[-1.0]).unwrap(),
+        vec![1.0 - p_left, p_left]
+    );
+    // raw = -1.0 < 0 -> classes[0].
+    assert_eq!(predictor.predict_one(&[-1.0]).unwrap(), 0.0);
+
+    // Non-zero prior: init_raw = 0.5 * logit(0.75) = 0.5 * ln(3).
+    let nonzero = parse(&gbc_model(
+        1,
+        vec![0, 1],
+        "exponential",
+        1.0,
+        vec![0.25, 0.75],
+        vec![vec![leaf_tree(vec![0.0])]],
+    ));
+    let predictor = Predictor::new(&nonzero);
+    let init = 0.5 * (0.75f64 / 0.25f64).ln();
+    assert_eq!(predictor.decision_function_one(&[0.0]).unwrap(), vec![init]);
+    assert_eq!(predictor.predict_one(&[0.0]).unwrap(), 1.0);
+}
+
+#[test]
+fn gradient_boosting_classifier_rejects_nan_and_inf() {
+    let value = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.5, 0.5],
+        vec![vec![leaf_tree(vec![0.5])]],
+    );
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+    expect_invalid_input(
+        predictor.predict_one(&[f64::NAN]),
+        "does not accept missing values",
+    );
+    expect_invalid_input(
+        predictor.predict_proba_one(&[f64::NAN]),
+        "does not accept missing values",
+    );
+    expect_invalid_input(
+        predictor.decision_function_one(&[f64::NAN]),
+        "does not accept missing values",
+    );
+    expect_invalid_input(predictor.predict_one(&[f64::INFINITY]), "infinity");
+    expect_invalid_input(
+        predictor.predict_proba_one(&[f64::NEG_INFINITY]),
+        "infinity",
+    );
+    expect_invalid_input(
+        predictor.predict_batch(&[&[0.0], &[f64::NAN]]),
+        "does not accept missing values",
+    );
+    expect_invalid_input(
+        predictor.predict_proba_batch(&[&[f64::INFINITY]]),
+        "infinity",
+    );
+}
+
+#[test]
+fn gradient_boosting_classifier_batch_apis() {
+    let model = parse(&gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.25, 0.75],
+        vec![vec![split_tree(0, 0.5, false, vec![-1.0], vec![2.0])]],
+    ));
+    let predictor = Predictor::new(&model);
+    let rows: [&[f64]; 2] = [&[0.0], &[2.0]];
+    let init = (0.75f64 / 0.25f64).ln();
+    let raw_left = init + -0.1;
+    let raw_right = init + 0.1 * 2.0;
+
+    assert_eq!(predictor.predict_batch(&rows).unwrap(), vec![1.0, 1.0]);
+    assert_eq!(
+        predictor.decision_function_batch(&rows).unwrap(),
+        vec![vec![raw_left], vec![raw_right]]
+    );
+    let mut decision_flat = [9.0f64; 4];
+    assert_eq!(
+        predictor
+            .decision_function_batch_into(&rows, &mut decision_flat)
+            .unwrap(),
+        2
+    );
+    assert_eq!(&decision_flat[..2], &[raw_left, raw_right]);
+    assert_eq!(&decision_flat[2..], &[9.0, 9.0]);
+
+    let p_left = test_expit(raw_left);
+    let p_right = test_expit(raw_right);
+    let proba = predictor.predict_proba_batch(&rows).unwrap();
+    assert_eq!(
+        proba,
+        vec![vec![1.0 - p_left, p_left], vec![1.0 - p_right, p_right]]
+    );
+    let mut proba_flat = [9.0f64; 6];
+    assert_eq!(
+        predictor
+            .predict_proba_batch_into(&rows, &mut proba_flat)
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        &proba_flat[..4],
+        &[1.0 - p_left, p_left, 1.0 - p_right, p_right]
+    );
+    assert_eq!(&proba_flat[4..], &[9.0, 9.0]);
+
+    let mut proba_one = [9.0f64; 3];
+    assert_eq!(
+        predictor
+            .predict_proba_one_into(&[0.0], &mut proba_one)
+            .unwrap(),
+        2
+    );
+    assert_eq!(&proba_one[..2], &[1.0 - p_left, p_left]);
+    assert_eq!(proba_one[2], 9.0);
+
+    let mut decision_one = [9.0f64; 2];
+    assert_eq!(
+        predictor
+            .decision_function_one_into(&[2.0], &mut decision_one)
+            .unwrap(),
+        1
+    );
+    assert_eq!(decision_one[0], raw_right);
+    assert_eq!(decision_one[1], 9.0);
+
+    expect_invalid_input(
+        predictor.decision_function_one_into(&[0.0], &mut []),
+        "output buffer",
+    );
+    expect_invalid_input(
+        predictor.predict_proba_one_into(&[0.0], &mut [0.0]),
+        "output buffer",
+    );
+    expect_invalid_input(
+        predictor.decision_function_batch_into(&rows, &mut [0.0]),
+        "batch produces 2",
+    );
+}
+
+#[test]
+fn gradient_boosting_classifier_multiclass_decision_batch_width() {
+    let value = gbc_model(
+        1,
+        vec![0, 1, 2],
+        "log_loss",
+        0.5,
+        vec![0.2, 0.3, 0.5],
+        vec![vec![
+            leaf_tree(vec![1.0]),
+            leaf_tree(vec![2.0]),
+            leaf_tree(vec![3.0]),
+        ]],
+    );
+    let model = parse(&value);
+    let predictor = Predictor::new(&model);
+    let rows: [&[f64]; 2] = [&[0.0], &[1.0]];
+    let batch = predictor.decision_function_batch(&rows).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].len(), 3);
+    assert_eq!(batch[0], batch[1]);
+    let mut flat = [9.0f64; 8];
+    assert_eq!(
+        predictor
+            .decision_function_batch_into(&rows, &mut flat)
+            .unwrap(),
+        6
+    );
+    assert_eq!(&flat[6..], &[9.0, 9.0]);
+    let single = predictor.decision_function_one(&[0.0]).unwrap();
+    assert_eq!(&flat[..3], &single[..]);
+    expect_invalid_input(
+        predictor.decision_function_batch_into(&rows, &mut [0.0; 5]),
+        "batch produces 6",
+    );
+}
+
+#[test]
+fn gradient_boosting_classifier_guards() {
+    // exponential is binary-only.
+    let exp_multi = gbc_model(
+        1,
+        vec![0, 1, 2],
+        "exponential",
+        0.1,
+        vec![0.2, 0.3, 0.5],
+        vec![vec![
+            leaf_tree(vec![0.0]),
+            leaf_tree(vec![0.0]),
+            leaf_tree(vec![0.0]),
+        ]],
+    );
+    assert_invalid_model(&exp_multi, "exponential");
+    assert_invalid_model(&exp_multi, "binary");
+
+    // unknown loss with HistGradientBoosting guidance.
+    let bad_loss = gbc_model(
+        1,
+        vec![0, 1],
+        "hinge",
+        0.1,
+        vec![0.5, 0.5],
+        vec![vec![leaf_tree(vec![0.0])]],
+    );
+    assert_invalid_model(&bad_loss, "unsupported");
+    assert_invalid_model(&bad_loss, "log_loss");
+
+    // init_prior wrong length / non-number.
+    let bad_prior = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.5],
+        vec![vec![leaf_tree(vec![0.0])]],
+    );
+    assert_invalid_model(&bad_prior, "init_prior");
+    let mut non_number = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.5, 0.5],
+        vec![vec![leaf_tree(vec![0.0])]],
+    );
+    non_number["init_prior"] = json!([0.5, "x"]);
+    assert_invalid_model(&non_number, "must be a number");
+
+    // binary stage must have exactly 1 tree.
+    let two_trees = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.5, 0.5],
+        vec![vec![leaf_tree(vec![0.0]), leaf_tree(vec![0.0])]],
+    );
+    assert_invalid_model(&two_trees, "expected 1");
+
+    // multiclass stage must have K trees.
+    let short_stage = gbc_model(
+        1,
+        vec![0, 1, 2],
+        "log_loss",
+        0.1,
+        vec![0.2, 0.3, 0.5],
+        vec![vec![leaf_tree(vec![0.0]), leaf_tree(vec![0.0])]],
+    );
+    assert_invalid_model(&short_stage, "expected 3");
+
+    // empty stages.
+    let no_stages = gbc_model(1, vec![0, 1], "log_loss", 0.1, vec![0.5, 0.5], vec![]);
+    assert_invalid_model(&no_stages, "at least one boosting stage");
+
+    // tree values must be scalar (row length 1).
+    let wide_values = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.5, 0.5],
+        vec![vec![leaf_tree(vec![0.0, 1.0])]],
+    );
+    assert_invalid_model(&wide_values, "expected 1 value columns");
+
+    // learning_rate missing / non-numeric.
+    let mut no_lr = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.5, 0.5],
+        vec![vec![leaf_tree(vec![0.0])]],
+    );
+    no_lr.as_object_mut().unwrap().remove("learning_rate");
+    assert_invalid_model(&no_lr, "learning_rate");
+    let mut bad_lr = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.5, 0.5],
+        vec![vec![leaf_tree(vec![0.0])]],
+    );
+    bad_lr["learning_rate"] = json!("fast");
+    assert_invalid_model(&bad_lr, "learning_rate");
+
+    // classes are required.
+    let mut no_classes = gbc_model(
+        1,
+        vec![0, 1],
+        "log_loss",
+        0.1,
+        vec![0.5, 0.5],
+        vec![vec![leaf_tree(vec![0.0])]],
+    );
+    no_classes.as_object_mut().unwrap().remove("classes");
+    assert_invalid_model(&no_classes, "classes");
+}
+
+/// Argmax-first helper for expected-value computation in tests.
+fn argmax(values: &[f64]) -> usize {
+    let mut best = 0usize;
+    for (index, &value) in values.iter().enumerate() {
+        if value > values[best] {
+            best = index;
+        }
+    }
+    best
+}

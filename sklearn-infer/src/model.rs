@@ -173,6 +173,22 @@ pub(crate) struct Tree {
     pub(crate) iso_depth_term: Option<Vec<f64>>,
 }
 
+/// Loss of a `gradient_boosting_classifier` model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GbcLoss {
+    LogLoss,
+    Exponential,
+}
+
+impl GbcLoss {
+    fn as_str(self) -> &'static str {
+        match self {
+            GbcLoss::LogLoss => "log_loss",
+            GbcLoss::Exponential => "exponential",
+        }
+    }
+}
+
 /// Kind-specific payload (schema section 2).
 #[derive(Debug, Clone)]
 pub(crate) enum Payload {
@@ -181,6 +197,13 @@ pub(crate) enum Payload {
     },
     Forest {
         trees: Vec<Tree>,
+    },
+    GradientBoostingClassifier {
+        loss: GbcLoss,
+        learning_rate: f64,
+        init_raw: Vec<f64>,
+        /// Stage-major: `stages[s]` has 1 tree (binary) or K trees (multiclass).
+        stages: Vec<Vec<Tree>>,
     },
     IsolationForest {
         trees: Vec<Tree>,
@@ -254,6 +277,7 @@ impl Model {
         let (task, classes, payload) = match kind {
             Kind::DecisionTree => parse_decision_tree(object, num_features)?,
             Kind::RandomForest | Kind::ExtraTrees => parse_forest(object, num_features, kind)?,
+            Kind::GradientBoostingClassifier => parse_gbc(object, num_features)?,
             Kind::IsolationForest => parse_isolation_forest(object, num_features)?,
             other => {
                 return Err(invalid_model(format!(
@@ -322,6 +346,7 @@ impl Model {
         match &self.payload {
             Payload::DecisionTree { .. } => 1,
             Payload::Forest { trees } => trees.len(),
+            Payload::GradientBoostingClassifier { stages, .. } => stages.iter().map(Vec::len).sum(),
             Payload::IsolationForest { trees, .. } => trees.len(),
         }
     }
@@ -337,19 +362,30 @@ impl Model {
     pub fn feature_names(&self) -> &[String] {
         &self.feature_names
     }
+
+    /// Loss name of gradient boosting models (`"log_loss"`, `"exponential"`,
+    /// `"squared"`, ...), `None` for every other kind.
+    pub fn loss(&self) -> Option<&'static str> {
+        match &self.payload {
+            Payload::GradientBoostingClassifier { loss, .. } => Some(loss.as_str()),
+            _ => None,
+        }
+    }
 }
 
 fn invalid_model(message: impl Into<String>) -> Error {
     Error::InvalidModel(message.into())
 }
 
-const SUPPORTED_KINDS: &str = "decision_tree, random_forest, extra_trees, isolation_forest";
+const SUPPORTED_KINDS: &str =
+    "decision_tree, random_forest, extra_trees, gradient_boosting_classifier, isolation_forest";
 
 fn parse_kind(raw: &str) -> Result<Kind> {
     match raw {
         "decision_tree" => Ok(Kind::DecisionTree),
         "random_forest" => Ok(Kind::RandomForest),
         "extra_trees" => Ok(Kind::ExtraTrees),
+        "gradient_boosting_classifier" => Ok(Kind::GradientBoostingClassifier),
         "isolation_forest" => Ok(Kind::IsolationForest),
         other => {
             let lower = other.to_ascii_lowercase();
@@ -616,6 +652,129 @@ fn parse_forest(
         )?);
     }
     Ok((Some(task), classes, Payload::Forest { trees }))
+}
+
+/// Float32 epsilon (2^-23) used to clip prior probabilities before taking
+/// logs in `gradient_boosting_classifier` init_raw (schema 4.6).
+const INIT_EPS: f64 = 1.1920928955078125e-07;
+
+fn logit(value: f64) -> f64 {
+    (value / (1.0 - value)).ln()
+}
+
+/// Schema 4.6 `init_raw` from `init_prior`:
+/// * log_loss binary: `logit(clip(p1, eps, 1 - eps))` (scalar, length 1);
+/// * log_loss multiclass: `ln(clip(p_k)) - mean_k(ln(clip(p_k)))`;
+/// * exponential binary: `0.5 * logit(clip(p1, eps, 1 - eps))`.
+fn gbc_init_raw(loss: GbcLoss, k: usize, prior: &[f64]) -> Vec<f64> {
+    let clipped = |p: f64| p.clamp(INIT_EPS, 1.0 - INIT_EPS);
+    match loss {
+        GbcLoss::LogLoss if k == 2 => vec![logit(clipped(prior[1]))],
+        GbcLoss::Exponential => vec![0.5 * logit(clipped(prior[1]))],
+        GbcLoss::LogLoss => {
+            let logs: Vec<f64> = prior.iter().map(|&p| clipped(p).ln()).collect();
+            let mean = logs.iter().sum::<f64>() / k as f64;
+            logs.iter().map(|&value| value - mean).collect()
+        }
+    }
+}
+
+fn parse_gbc(
+    object: &Map<String, Value>,
+    num_features: usize,
+) -> Result<(Option<Task>, Vec<ClassLabel>, Payload)> {
+    let label = Kind::GradientBoostingClassifier.as_str();
+    let classes = parse_classes(object)?;
+    let k = classes.len();
+
+    let loss_raw = object
+        .get("loss")
+        .ok_or_else(|| invalid_model(format!("{label} is missing required string `loss`")))?
+        .as_str()
+        .ok_or_else(|| invalid_model(format!("`{label}.loss` must be a string")))?;
+    let loss = match loss_raw {
+        "log_loss" => GbcLoss::LogLoss,
+        "exponential" => {
+            if k != 2 {
+                return Err(invalid_model(format!(
+                    "{label}: loss \"exponential\" is only supported for binary classification, found {k} classes (sklearn raises at fit for multiclass exponential loss)"
+                )));
+            }
+            GbcLoss::Exponential
+        }
+        other => {
+            return Err(invalid_model(format!(
+                "unsupported {label} loss `{other}` (supported: \"log_loss\", \"exponential\"; HistGradientBoosting* estimators are not supported)"
+            )))
+        }
+    };
+
+    let learning_rate = finite_f64(
+        object.get("learning_rate").ok_or_else(|| {
+            invalid_model(format!(
+                "{label} is missing required number `learning_rate`"
+            ))
+        })?,
+        &format!("{label}.learning_rate"),
+    )?;
+
+    let raw_prior = required_array(object, "init_prior", label)?;
+    if raw_prior.len() != k {
+        return Err(invalid_model(format!(
+            "{label}.init_prior has length {}, expected {k} (one prior per class)",
+            raw_prior.len()
+        )));
+    }
+    let mut init_prior = Vec::with_capacity(k);
+    for (index, item) in raw_prior.iter().enumerate() {
+        init_prior.push(finite_f64(item, &format!("{label}.init_prior[{index}]"))?);
+    }
+    let init_raw = gbc_init_raw(loss, k, &init_prior);
+
+    let raw_stages = required_array(object, "trees", label)?;
+    if raw_stages.is_empty() {
+        return Err(invalid_model(format!(
+            "{label}: `trees` must contain at least one boosting stage"
+        )));
+    }
+    let trees_per_stage = if k == 2 { 1 } else { k };
+    let mut stages = Vec::with_capacity(raw_stages.len());
+    for (stage_index, raw_stage) in raw_stages.iter().enumerate() {
+        let stage = raw_stage.as_array().ok_or_else(|| {
+            invalid_model(format!(
+                "{label}.trees[{stage_index}] must be an array of trees (stage-major)"
+            ))
+        })?;
+        if stage.len() != trees_per_stage {
+            return Err(invalid_model(format!(
+                "{label}.trees[{stage_index}] has {} trees, expected {trees_per_stage} (stage-major: binary stages have exactly 1 tree, multiclass stages have one tree per class)",
+                stage.len()
+            )));
+        }
+        let mut parsed = Vec::with_capacity(trees_per_stage);
+        for (class_index, raw_tree) in stage.iter().enumerate() {
+            parsed.push(parse_tree(
+                raw_tree,
+                &format!("{label}.trees[{stage_index}][{class_index}]"),
+                num_features,
+                None,
+                ValueDim::Exact(1),
+                false,
+            )?);
+        }
+        stages.push(parsed);
+    }
+
+    Ok((
+        Some(Task::Classification),
+        classes,
+        Payload::GradientBoostingClassifier {
+            loss,
+            learning_rate,
+            init_raw,
+            stages,
+        },
+    ))
 }
 
 fn parse_isolation_forest(
