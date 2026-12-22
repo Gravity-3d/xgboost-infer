@@ -1,0 +1,12 @@
+{
+  "case": "reg_base_score",
+  "objective": "reg:squarederror",
+  "num_features": 4,
+  "num_classes": 0,
+  "base_score": "[1.7E0]",
+  "rows": 36,
+  "num_trees": 5,
+  "split_nodes_with_default_left": 0,
+  "total_split_nodes": 35,
+  "tolerance": 1e-06
+}

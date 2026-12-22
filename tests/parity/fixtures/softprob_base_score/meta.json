@@ -1,0 +1,12 @@
+{
+  "case": "softprob_base_score",
+  "objective": "multi:softprob",
+  "num_features": 5,
+  "num_classes": 3,
+  "base_score": "[3E-1,3E-1,3E-1]",
+  "rows": 39,
+  "num_trees": 18,
+  "split_nodes_with_default_left": 0,
+  "total_split_nodes": 107,
+  "tolerance": 1e-06
+}

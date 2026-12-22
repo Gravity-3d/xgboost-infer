@@ -1,0 +1,86 @@
+[
+  {
+    "case": "reg_d3",
+    "objective": "reg:squarederror",
+    "num_features": 6,
+    "num_classes": 0,
+    "base_score": "[-2.0841217E-1]",
+    "rows": 40,
+    "num_trees": 5,
+    "split_nodes_with_default_left": 0,
+    "total_split_nodes": 35,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "reg_d2_missing",
+    "objective": "reg:squarederror",
+    "num_features": 5,
+    "num_classes": 0,
+    "base_score": "[-1.5842919E-1]",
+    "rows": 36,
+    "num_trees": 4,
+    "split_nodes_with_default_left": 6,
+    "total_split_nodes": 12,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "reg_base_score",
+    "objective": "reg:squarederror",
+    "num_features": 4,
+    "num_classes": 0,
+    "base_score": "[1.7E0]",
+    "rows": 36,
+    "num_trees": 5,
+    "split_nodes_with_default_left": 0,
+    "total_split_nodes": 35,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "binary_d4",
+    "objective": "binary:logistic",
+    "num_features": 8,
+    "num_classes": 0,
+    "base_score": "[5.25E-1]",
+    "rows": 44,
+    "num_trees": 8,
+    "split_nodes_with_default_left": 0,
+    "total_split_nodes": 51,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "binary_base_score",
+    "objective": "binary:logistic",
+    "num_features": 4,
+    "num_classes": 0,
+    "base_score": "[2.5E-1]",
+    "rows": 36,
+    "num_trees": 6,
+    "split_nodes_with_default_left": 0,
+    "total_split_nodes": 25,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "softprob_d3",
+    "objective": "multi:softprob",
+    "num_features": 6,
+    "num_classes": 3,
+    "base_score": "[-3.5770535E-2,-1.00308776E-1,1.3607919E-1]",
+    "rows": 42,
+    "num_trees": 27,
+    "split_nodes_with_default_left": 0,
+    "total_split_nodes": 169,
+    "tolerance": 1e-06
+  },
+  {
+    "case": "softprob_base_score",
+    "objective": "multi:softprob",
+    "num_features": 5,
+    "num_classes": 3,
+    "base_score": "[3E-1,3E-1,3E-1]",
+    "rows": 39,
+    "num_trees": 18,
+    "split_nodes_with_default_left": 0,
+    "total_split_nodes": 107,
+    "tolerance": 1e-06
+  }
+]
