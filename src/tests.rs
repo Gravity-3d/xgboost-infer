@@ -910,3 +910,11 @@ fn tolerates_unknown_fields_everywhere() {
         -0.5
     );
 }
+
+#[test]
+fn rejects_non_finite_base_score() {
+    for base in ["inf", "[inf]", "[1.0,inf]", "NaN", "[NaN]", "[5.0E-1,-inf]"] {
+        let value = base_model("reg:squarederror", 1, 0, base, vec![], None);
+        expect_invalid_model(&value, "base_score");
+    }
+}

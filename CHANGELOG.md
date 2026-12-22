@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prediction API: `Model::from_json`, `Model::from_file`,
   `Predictor::predict_one`, `Predictor::predict_one_multi`,
   `Predictor::predict_batch`.
+- C ABI (`src/ffi.rs`, exported by the `cdylib`/`staticlib` targets):
+  `xgbi_load_model_from_json` / `xgbi_load_model_from_file` / `xgbi_free_model` /
+  `xgbi_predict_row` / `xgbi_num_features` / `xgbi_num_outputs` / `xgbi_last_error`
+  with `XGBI_STATUS_*` codes; panic-guarded boundaries, thread-local error strings.
+- Hardening: parser proven total - truncation battery + 2000-iteration seeded
+  mutation fuzz (`tests/hardening.rs`); malformed models return
+  `Error::InvalidModel`, including non-finite `base_score` values.
 - Parity test harness: fixtures generated from real XGBoost 3.2.0 with fixed
   seeds (`tests/parity/gen_fixtures.py`) — 7 models, 253 rows, tolerance 1e-6.
 

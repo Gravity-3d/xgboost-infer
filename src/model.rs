@@ -252,6 +252,11 @@ fn parse_base_score(raw: &str) -> Result<Vec<f64>> {
         let value: f64 = token.parse().map_err(|_| {
             Error::InvalidModel(format!("invalid base_score entry `{token}` in `{raw}`"))
         })?;
+        if !value.is_finite() {
+            return Err(Error::InvalidModel(format!(
+                "base_score entry `{token}` in `{raw}` is not finite"
+            )));
+        }
         values.push(value);
     }
     if values.is_empty() {
