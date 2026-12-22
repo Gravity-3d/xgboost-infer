@@ -1,0 +1,31 @@
+[package]
+name = "bench-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone FFI-measurement crate for BENCHMARKS.md (wave 6, w6-t3).
+# Deliberately NOT a workspace member (excluded in the root Cargo.toml
+# [workspace] table) and excluded from the xgboost-infer package file set
+# (root [package] exclude). Own lockfile; std-only, no third-party crates.
+
+[workspace]
+
+[lib]
+name = "bench_ffi"
+path = "src/lib.rs"
+
+# LightGBM: links the import lib shipped in the python wheel
+# (site-packages\lightgbm\lib\lib_lightgbm.lib); lib_lightgbm.dll must be on
+# PATH at process start (site-packages\lightgbm\bin).
+[[bench]]
+name = "ffi_lgbm"
+harness = false
+path = "benches/ffi_lgbm.rs"
+
+# XGBoost: no import lib ships with the wheel; the C API is resolved at
+# runtime via LoadLibraryA/GetProcAddress against the shipped xgboost.dll.
+[[bench]]
+name = "ffi_xgb"
+harness = false
+path = "benches/ffi_xgb.rs"
