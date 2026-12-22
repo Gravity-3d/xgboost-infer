@@ -91,6 +91,7 @@ def write_csv(path, rows):
 def train_case(case, rng):
     params = dict(case["params"])
     n_train, n_features = case["n_train"], case["n_features"]
+    feature_names = case.get("feature_names")
     X_clean = rng.normal(size=(n_train, n_features)).astype(np.float64)
     obj = params["objective"]
     if obj == "reg:squarederror":
@@ -107,7 +108,10 @@ def train_case(case, rng):
     if case.get("train_nan_frac", 0.0):
         X = X_clean.copy()
         X[rng.random(size=X.shape) < case["train_nan_frac"]] = np.nan
-    dtrain = xgb.DMatrix(X, label=y, missing=np.nan)
+    kwargs = {"label": y, "missing": np.nan}
+    if feature_names:
+        kwargs["feature_names"] = feature_names
+    dtrain = xgb.DMatrix(X, **kwargs)
     return xgb.train(params, dtrain, num_boost_round=case["rounds"])
 
 def probe_rows(model_json, n_features, rng, base_rows):
@@ -158,7 +162,10 @@ def generate_case(out_dir, case, rng):
     rows += probe_rows(model_json, n_features, rng, [list(r) for r in clean[:3]])
 
     X = np.asarray(rows, dtype=np.float64)
-    preds = reloaded.predict(xgb.DMatrix(X, missing=np.nan))
+    pd_kwargs = {"missing": np.nan}
+    if case.get("feature_names"):
+        pd_kwargs["feature_names"] = case["feature_names"]
+    preds = reloaded.predict(xgb.DMatrix(X, **pd_kwargs))
     preds2 = np.asarray(preds, dtype=np.float64)
     if preds2.ndim == 1:
         expected = [[float(v)] for v in preds2]
@@ -185,6 +192,7 @@ def generate_case(out_dir, case, rng):
     write_csv(os.path.join(out_dir, "expected.csv"), expected)
     meta = {
         "case": case["name"],
+        "xgboost_version": xgb.__version__,
         "objective": case["params"]["objective"],
         "num_features": n_features,
         "num_classes": int(lmp.get("num_class", "0")),
@@ -218,25 +226,41 @@ CASES = [
     dict(name="softprob_base_score", params=dict(objective="multi:softprob", max_depth=3, eta=0.25,
                                                  num_class=3, base_score=0.3),
          n_features=5, n_train=150, n_rows=15, rounds=6),
+    dict(name="binary_named_features", params=dict(objective="binary:logistic", max_depth=3, eta=0.3),
+         n_features=5, n_train=100, n_rows=12, rounds=6,
+         feature_names=["age", "income", "score", "tenure", "balance"]),
 ]
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="tests/parity/fixtures")
     ap.add_argument("--cases", default="", help="comma-separated case names (default: all)")
+    ap.add_argument("--tag", default="", help="suffix case names (cross-version matrix, e.g. _xgboost17)")
+    ap.add_argument("--manifest", default="overwrite", choices=["overwrite", "append"])
     args = ap.parse_args()
     wanted = [c.strip() for c in args.cases.split(",") if c.strip()]
     manifest = []
     for i, case in enumerate(CASES):
         if wanted and case["name"] not in wanted:
             continue
+        case = dict(case)
+        if args.tag:
+            case["name"] = case["name"] + args.tag
         rng = np.random.default_rng(1000 + i)
         meta = generate_case(os.path.join(args.out, case["name"]), case, rng)
         manifest.append(meta)
         print("generated", json.dumps(meta))
-    with open(os.path.join(args.out, "manifest.json"), "w") as f:
+    mpath = os.path.join(args.out, "manifest.json")
+    if args.manifest == "append" and os.path.exists(mpath):
+        with open(mpath) as f:
+            old_manifest = json.load(f)
+        by_name = {m["case"]: m for m in old_manifest}
+        for m in manifest:
+            by_name[m["case"]] = m
+        manifest = list(by_name.values())
+    with open(mpath, "w") as f:
         json.dump(manifest, f, indent=2)
-    print("done:", len(manifest), "cases")
+    print("done:", len(manifest), "cases in manifest")
 
 if __name__ == "__main__":
     main()

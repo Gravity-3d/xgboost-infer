@@ -1,0 +1,13 @@
+{
+  "case": "binary_named_features",
+  "xgboost_version": "3.2.0",
+  "objective": "binary:logistic",
+  "num_features": 5,
+  "num_classes": 0,
+  "base_score": "[4.6E-1]",
+  "rows": 36,
+  "num_trees": 6,
+  "split_nodes_with_default_left": 0,
+  "total_split_nodes": 28,
+  "tolerance": 1e-06
+}
